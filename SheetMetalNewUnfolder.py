@@ -736,12 +736,12 @@ class BendAllowanceCalculator:
         # values, perform piecewise linear interpolation.
         else:
             i = 0
-            while r_over_t <= self.radius_thickness_values[i]:
+            while r_over_t >= self.radius_thickness_values[i]:
                 i += 1
-            kf1 = self.k_factor_values[i]
-            kf2 = self.k_factor_values[i + 1]
-            rt1 = self.radius_thickness_values[i]
-            rt2 = self.radius_thickness_values[i + 1]
+            kf1 = self.k_factor_values[i - 1]
+            kf2 = self.k_factor_values[i]
+            rt1 = self.radius_thickness_values[i - 1]
+            rt2 = self.radius_thickness_values[i]
             kf_val = kf1 + (kf2 - kf1) * ((r_over_t - rt1) / (rt2 - rt1))
         # We use the ansi definition of the k-factor everywhere
         # internally.
