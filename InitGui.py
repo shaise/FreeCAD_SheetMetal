@@ -69,6 +69,7 @@ class SMWorkbench(Workbench):
         import SheetMetalFormingCmd
         import SheetMetalJunction
         import SheetMetalRelief
+        import SheetMetalRoll
         import SheetMetalUnfoldCmd
         import SheetMetalUnfolder
         import SketchOnSheetMetalCmd
@@ -94,6 +95,7 @@ class SMWorkbench(Workbench):
             "SheetMetal_SketchOnSheet",
             "SheetMetal_AddCutout",
             "SheetMetal_Forming",
+            "SheetMetal_Roll",
             ]
 
         if engineering_mode_enabled():

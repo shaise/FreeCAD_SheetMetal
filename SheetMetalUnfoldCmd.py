@@ -34,6 +34,7 @@ import SheetMetalLookup
 
 import SheetMetalBendCuts
 import SheetMetalKfactor
+import SheetMetalRoll
 import SheetMetalTools
 import SheetMetalUnfolder
 from engineering_mode import engineering_mode_enabled
@@ -580,6 +581,43 @@ class SMUnfold:
             )
         return shape, sketches
 
+    def rollKFactorFunction(self, obj):
+        """Return f(inside_radius, thickness) giving the ANSI K-factor."""
+        din = obj.KFactorStandard == "din"
+        if obj.MaterialSheet in ["_manual", "_none"]:
+            kfactor = obj.KFactor / 2.0 if din else obj.KFactor
+            return lambda _radius, _thickness: kfactor
+        if obj.MaterialSheet.startswith("csv_"):
+            def csvKFactor(_radius, thickness):
+                k_val = SheetMetalLookup.get_k_factor_from_csv(obj.MaterialSheet, thickness)
+                return k_val / 2.0 if din else k_val
+            return csvKFactor
+        if not NewUnfolderAvailable:
+            raise SheetMetalRoll.RollException(
+                "Unfolding a rolled sheet with a material definition sheet "
+                "needs the networkx package")
+        sheet = FreeCAD.ActiveDocument.getObject(obj.MaterialSheet)
+        if sheet is None:
+            sheet = FreeCAD.ActiveDocument.getObjectsByLabel(obj.MaterialSheet)[0]
+        return BendAllowanceCalculator.from_spreadsheet(sheet).get_k_factor
+
+    def rollUnfolder(self, obj, baseObject, baseFace):
+        """Unroll a cylindrical or conical sheet (see SheetMetalRoll)."""
+        FreeCAD.Console.PrintMessage("Using roll unfolding system\n")
+        shape = baseObject.Shape.transformed(baseObject.Placement.toMatrix().inverse())
+        solid, flatFace, _thickness = SheetMetalRoll.unrollShape(
+            shape, baseFace, self.rollKFactorFunction(obj))
+        sketches = []
+        if obj.GenerateSketch:
+            if NewUnfolderAvailable:
+                edges = SheetMetalRoll.flatPatternEdges(flatFace)
+                sketches.append(SheetMetalNewUnfolder.SketchExtraction.edges_to_sketch_object(
+                    edges, f"{obj.Label}_Sketch", obj.UnfoldSketches, obj.Proxy.SketchColor))
+            else:
+                SMLogger.warning(translate("SheetMetal",
+                    "The flat sketch of a rolled sheet needs the networkx package\n"))
+        return solid, sketches
+
     def execute(self, fp):
         """Print a short message when doing a recomputation.
 
@@ -591,7 +629,11 @@ class SMUnfold:
         baseObj, baseFace = SheetMetalTools.smGetSubElementName(fp.baseObject[1][0])
         if baseObj is None:
             baseObj = fp.baseObject[0]
-        if not NewUnfolderAvailable or SheetMetalTools.use_old_unfolder():
+        if SheetMetalRoll.isRollFace(baseObj.Shape.getElement(baseFace)):
+            # Rolled sheets have no flat root face: unroll the
+            # selected cylindrical or conical face instead.
+            shape, sketches = self.rollUnfolder(fp, baseObj, baseFace)
+        elif not NewUnfolderAvailable or SheetMetalTools.use_old_unfolder():
             shape, sketches = self.oldUnfolder(fp, baseObj, baseFace)
         else:
             shape, sketches = self.newUnfolder(fp, baseObj, baseFace)
@@ -1022,7 +1064,8 @@ if SheetMetalTools.isGuiLoaded():
                     "ToolTip": translate(
                         "SheetMetal",
                         "Flatten folded sheet metal object.\n"
-                        "1. Select flat face on sheetmetal shape.\n"
+                        "1. Select flat face on sheetmetal shape\n"
+                        "   (or the inside/outside face of a rolled sheet).\n"
                         "2. Change parameters from task Panel to create "
                         "unfold Shape & Flatten drawing.",
                         ),
@@ -1048,7 +1091,8 @@ if SheetMetalTools.isGuiLoaded():
             ):
                 return False
             selFace = Gui.Selection.getSelectionEx()[0].SubObjects[0]
-            return isinstance(selFace.Surface, Part.Plane)
+            return (isinstance(selFace.Surface, Part.Plane)
+                    or SheetMetalRoll.isRollFace(selFace))
 
 
     class SMRecomputeUnfoldsCommandClass:
@@ -1120,7 +1164,8 @@ if SheetMetalTools.isGuiLoaded():
             ):
                 return False
             selFace = Gui.Selection.getSelectionEx()[0].SubObjects[0]
-            return isinstance(selFace.Surface, Part.Plane)
+            return (isinstance(selFace.Surface, Part.Plane)
+                    or SheetMetalRoll.isRollFace(selFace))
 
 
     Gui.addCommand("SheetMetal_UnattendedUnfold", SMUnfoldUnattendedCommandClass())
