@@ -372,3 +372,22 @@ class TestRollBends(unittest.TestCase):
         self.doc.recompute()
         self.assertTrue(unfold.Shape.isValid())
         self.assertNotIn("Invalid", unfold.State)
+
+    def test_gap_or_angle_defines_the_roll(self):
+        roll = self.makeRoll([((50, 0), (50, 60))], thickness=2.0, gap=3.0)
+        neutral = 50.0 + 0.4 * 2.0
+        # Seam gap given: the angle is computed.
+        self.assertEqual(roll.DefineBy, "Seam gap")
+        self.assertAlmostEqual(roll.Angle.Value, 360.0 - math.degrees(3.0 / neutral), places=6)
+        self.assertNotIn("Touched", roll.State)
+        # Rolled angle given: the gap is computed.
+        roll.DefineBy = "Rolled angle"
+        roll.Angle = 300.0
+        self.doc.recompute()
+        self.assertAlmostEqual(roll.Gap.Value, math.radians(60.0) * neutral, places=6)
+        self.assertNotIn("Touched", roll.State)
+        self.assertAlmostEqual(roll.Proxy.getRollGeometry(roll).sweep, 300.0, places=9)
+        # Changing the computed value has no effect.
+        roll.Gap = 1.0
+        self.doc.recompute()
+        self.assertAlmostEqual(roll.Gap.Value, math.radians(60.0) * neutral, places=6)

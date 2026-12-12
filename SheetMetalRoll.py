@@ -56,6 +56,7 @@ translate = FreeCAD.Qt.translate
 smElementMapVersion = "sm1."
 
 roll_types = ["Cylinder", "Cone"]
+define_by_types = ["Seam gap", "Rolled angle"]
 diameter_references = ["Inside", "Mean", "Outside"]
 _reference_offset = {"Inside": 0.0, "Mean": 0.5, "Outside": 1.0}
 
@@ -229,7 +230,11 @@ class RollGeometry:
             if min(pt[0] for pt in prim[1:]) < -1e-6:
                 raise RollException("The rolled sheet crosses the roll axis")
         r_in, r_out = self.inner[0][1][0], self.outer[0][1][0]
+        # Neutral radius at the start of the profile, where the gap is measured.
+        self.gapRadius = r_in + kfactor * (r_out - r_in)
         self.sweep = _sweepAngle([(r_in, 0)], [(r_out, 0)], angle, gap, kfactor)
+        # Seam gap that results from the rolled angle.
+        self.gap = math.radians(360.0 - self.sweep) * self.gapRadius
         if startMode == "centred":
             self.start = (360.0 - self.sweep) / 2.0 if self.sweep < 360.0 else 0.0
         else:
@@ -863,10 +868,17 @@ class SMRoll:
             diameter_references, defval="Inside")
         SheetMetalTools.smAddLengthProperty(obj, "Height",
             translate("SMRoll", "Height of the roll along its axis", "Property"), 80.0)
+        SheetMetalTools.smAddEnumProperty(obj, "DefineBy",
+            translate("SMRoll", "Value that defines the roll: the seam gap (the rolled "
+                      "angle is computed) or the rolled angle (the seam gap is computed)",
+                      "Property"),
+            define_by_types, defval="Seam gap")
         SheetMetalTools.smAddAngleProperty(obj, "Angle",
-            translate("SMRoll", "Rolled angle, 360 for a closed roll", "Property"), 360.0)
+            translate("SMRoll", "Rolled angle, 360 for a closed roll. Computed from the "
+                      "seam gap when DefineBy is 'Seam gap'", "Property"), 360.0)
         SheetMetalTools.smAddLengthProperty(obj, "Gap",
-            translate("SMRoll", "Seam gap, measured on the neutral surface at the bottom",
+            translate("SMRoll", "Seam gap, measured on the neutral surface at the start of "
+                      "the profile. Computed from the angle when DefineBy is 'Rolled angle'",
                       "Property"), 1.0)
         SheetMetalTools.smAddFloatProperty(obj, "KFactor",
             translate("SMRoll", "K-factor (ANSI) used to place the seam gap", "Property"), 0.5)
@@ -887,6 +899,10 @@ class SMRoll:
         return None
 
     def onChanged(self, fp, prop):
+        if prop == "DefineBy" and hasattr(fp, "Gap"):
+            byGap = fp.DefineBy == "Seam gap"
+            fp.setEditorMode("Gap", 0 if byGap else 1)    # 1 = read only
+            fp.setEditorMode("Angle", 1 if byGap else 0)
         if prop not in ("RollType", "Sketch") or not hasattr(fp, "Reversed"):
             return
         fromSketch = fp.Sketch is not None
@@ -898,11 +914,15 @@ class SMRoll:
 
     def getRollGeometry(self, fp):
         self.addVerifyProperties(fp)
+        if fp.DefineBy == "Seam gap":
+            angle, gap = 360.0, fp.Gap.Value
+        else:
+            angle, gap = fp.Angle.Value, 0.0
         if fp.Sketch is not None:
             return rollGeometryFromSketch(fp.Sketch,
                                           thickness=fp.Thickness.Value,
-                                          angle=fp.Angle.Value,
-                                          gap=fp.Gap.Value,
+                                          angle=angle,
+                                          gap=gap,
                                           reference=fp.DiameterReference,
                                           kfactor=fp.KFactor,
                                           reversed_=fp.Reversed,
@@ -914,13 +934,20 @@ class SMRoll:
                             diameter=fp.Diameter.Value,
                             topDiameter=fp.TopDiameter.Value,
                             height=fp.Height.Value,
-                            angle=fp.Angle.Value,
-                            gap=fp.Gap.Value,
+                            angle=angle,
+                            gap=gap,
                             reference=fp.DiameterReference,
                             kfactor=fp.KFactor)
 
     def execute(self, fp):
-        fp.Shape = self.getRollGeometry(fp).solid()
+        geo = self.getRollGeometry(fp)
+        # Show the value that follows from the one that defines the roll.
+        if fp.DefineBy == "Seam gap":
+            if abs(fp.Angle.Value - geo.sweep) > 1e-9:
+                fp.Angle = geo.sweep
+        elif abs(fp.Gap.Value - geo.gap) > 1e-9:
+            fp.Gap = geo.gap
+        fp.Shape = geo.solid()
 
 
 ###################################################################################################
@@ -951,23 +978,47 @@ if SheetMetalTools.isGuiLoaded():
             self.obj = obj
             self.form = SheetMetalTools.taskLoadUI("RollPanel.ui")
             obj.Proxy.addVerifyProperties(obj)
+            refresh = self.refreshComputed
             SheetMetalTools.taskConnectEnum(obj, self.form.rollType, "RollType",
                                             self.typeChanged)
             SheetMetalTools.taskConnectEnum(obj, self.form.diameterReference,
-                                            "DiameterReference")
-            SheetMetalTools.taskConnectSpin(obj, self.form.thicknessSpin, "Thickness")
-            SheetMetalTools.taskConnectSpin(obj, self.form.diameterSpin, "Diameter")
-            SheetMetalTools.taskConnectSpin(obj, self.form.topDiameterSpin, "TopDiameter")
-            SheetMetalTools.taskConnectSpin(obj, self.form.heightSpin, "Height")
-            SheetMetalTools.taskConnectSpin(obj, self.form.angleSpin, "Angle")
-            SheetMetalTools.taskConnectSpin(obj, self.form.gapSpin, "Gap")
-            SheetMetalTools.taskConnectSpin(obj, self.form.kFactorSpin, "KFactor")
+                                            "DiameterReference", refresh)
+            SheetMetalTools.taskConnectEnum(obj, self.form.defineBy, "DefineBy",
+                                            self.defineByChanged)
+            for spin, prop in ((self.form.thicknessSpin, "Thickness"),
+                               (self.form.diameterSpin, "Diameter"),
+                               (self.form.topDiameterSpin, "TopDiameter"),
+                               (self.form.heightSpin, "Height"),
+                               (self.form.angleSpin, "Angle"),
+                               (self.form.gapSpin, "Gap"),
+                               (self.form.kFactorSpin, "KFactor"),
+                               (self.form.radiusSpin, "Radius")):
+                SheetMetalTools.taskConnectSpin(obj, spin, prop, refresh)
             SheetMetalTools.taskConnectCheck(obj, self.form.reversedCheck, "Reversed")
-            SheetMetalTools.taskConnectSpin(obj, self.form.radiusSpin, "Radius")
+            self.defineByChanged()
             self.form.sketchName.setText(obj.Sketch.Label if obj.Sketch is not None else "")
             self.typeChanged()
 
+        def defineByChanged(self, _value=None):
+            byGap = self.form.defineBy.currentIndex() == define_by_types.index("Seam gap")
+            # Both values stay visible; the computed one is read only.
+            self.form.gapSpin.setReadOnly(not byGap)
+            self.form.angleSpin.setReadOnly(byGap)
+            self.form.gapSpin.setEnabled(byGap)
+            self.form.angleSpin.setEnabled(not byGap)
+            self.refreshComputed()
+
+        def refreshComputed(self, _value=None):
+            """Show the computed gap or angle after a recompute."""
+            for spin, prop in ((self.form.angleSpin, "Angle"), (self.form.gapSpin, "Gap")):
+                if spin.isEnabled():
+                    continue
+                spin.blockSignals(True)
+                spin.setProperty("value", getattr(self.obj, prop))
+                spin.blockSignals(False)
+
         def typeChanged(self, _value=None):
+            self.refreshComputed()
             fromSketch = self.obj.Sketch is not None
             isCone = self.form.rollType.currentIndex() == roll_types.index("Cone")
             for name in ("rollType", "diameterSpin", "heightSpin", "topDiameterSpin"):
