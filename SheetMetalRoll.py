@@ -101,92 +101,6 @@ def neutralRadius(insideRadius, thickness, kfactor):
     return insideRadius + kfactor * thickness
 
 
-def smCreateRoll(type_="Cylinder", thickness=1.0, diameter=100.0, topDiameter=50.0,
-                 height=100.0, angle=360.0, gap=0.0, reference="Inside", kfactor=0.5):
-    """Create the solid of a rolled cylinder or cone.
-
-    The roll axis is the Z axis and the bottom edge lies at Z = 0.  The
-    opening of the roll (seam gap or the part not rolled when the angle
-    is less than 360 degrees) is centred on the +X axis.
-
-    The seam gap is measured on the neutral surface at the bottom edge,
-    so it is also the gap that is left between the ends of the blank.
-    """
-    if thickness <= eps:
-        raise RollException("The thickness must be greater than zero")
-    inner, outer = _profileLines(type_, diameter, topDiameter, height, thickness, reference)
-    inner, outer = list(inner), list(outer)
-    sweep = _sweepAngle(inner, outer, angle, gap, kfactor)
-    shell = _revolveProfile(inner, outer, sweep)
-    if sweep < 360.0:
-        shell.rotate(Vector(), Vector(0, 0, 1), (360.0 - sweep) / 2.0)
-    return shell
-
-
-def _offsetPolyline(points, normals, distance):
-    """Offset an open (r, z) polyline, joining segments at sharp corners."""
-    def add(p, n, d):
-        return (p[0] + d * n[0], p[1] + d * n[1])
-
-    result = [add(points[0], normals[0], distance)]
-    for i in range(1, len(points) - 1):
-        n0, n1 = normals[i - 1], normals[i]
-        a = add(points[i], n0, distance)
-        b = add(points[i], n1, distance)
-        # Directions of the two offset lines.
-        d0 = (-n0[1], n0[0])
-        d1 = (-n1[1], n1[0])
-        det = d0[0] * d1[1] - d0[1] * d1[0]
-        if abs(det) < 1e-12:
-            result.append(b)
-            continue
-        t = ((b[0] - a[0]) * d1[1] - (b[1] - a[1]) * d1[0]) / det
-        result.append((a[0] + t * d0[0], a[1] + t * d0[1]))
-    result.append(add(points[-1], normals[-1], distance))
-    return result
-
-
-def _profileFromPoints(points, thickness, reference):
-    """Inner and outer polylines of a sheet whose reference surface is
-    the (r, z) polyline ``points``.
-
-    The outside of the sheet is the side away from the axis.  Segments
-    square to the axis (flat rings) take the side of the rest of the
-    profile.
-    """
-    points = [tuple(p) for p in points]
-    if len(points) < 2:
-        raise RollException("The roll profile needs at least one line")
-
-    def normals_of(pts):
-        normals = []
-        for (r0, z0), (r1, z1) in zip(pts[:-1], pts[1:]):
-            length = math.hypot(r1 - r0, z1 - z0)
-            if length < eps:
-                raise RollException("The roll profile has a zero length line")
-            normals.append(((z1 - z0) / length, -(r1 - r0) / length))
-        return normals
-
-    normals = normals_of(points)
-    weight = sum(n[0] * math.hypot(b[0] - a[0], b[1] - a[1])
-                 for n, a, b in zip(normals, points[:-1], points[1:]))
-    if weight < 0.0:
-        points.reverse()
-        normals = normals_of(points)
-    shift = -_reference_offset[reference] * thickness
-    inner = _offsetPolyline(points, normals, shift)
-    outer = _offsetPolyline(points, normals, shift + thickness)
-    if min(r for r, _z in inner + outer) < -eps:
-        raise RollException("The rolled sheet crosses the roll axis")
-    return inner, outer
-
-
-def _revolveProfile(inner, outer, sweep):
-    pts = [Vector(r, 0.0, z) for r, z in inner + list(reversed(outer))]
-    profile = Part.Face(Part.makePolygon(pts + [pts[0]]))
-    return profile.revolve(Vector(), Vector(0, 0, 1), sweep)
-
-
 def _sweepAngle(inner, outer, angle, gap, kfactor):
     neutral_r0 = inner[0][0] + kfactor * (outer[0][0] - inner[0][0])
     if gap > 0.0 and neutral_r0 <= eps:
@@ -260,23 +174,367 @@ def sketchRollProfile(sketch):
     return points, frame
 
 
+def _vec2(p, q):
+    return (q[0] - p[0], q[1] - p[1])
+
+
+def _dot2(a, b):
+    return a[0] * b[0] + a[1] * b[1]
+
+
+def _add2(p, v, k=1.0):
+    return (p[0] + k * v[0], p[1] + k * v[1])
+
+
+def _len2(v):
+    return math.hypot(v[0], v[1])
+
+
+class RollGeometry:
+    """Rolled sheet built from a reference profile in the (r, z) half plane.
+
+    The profile is an open polyline; every corner gets a bend whose
+    inside radius is ``radius`` (as Make Wall does), with concentric
+    inside and outside arcs.  The profile is revolved around the Z axis
+    of ``frame`` from ``start`` degrees by ``sweep`` degrees.
+    """
+
+    def __init__(self, points, thickness, reference="Inside", radius=0.0, angle=360.0,
+                 gap=0.0, kfactor=0.5, frame=None, startMode="centred", reversed_=False):
+        if thickness <= eps:
+            raise RollException("The thickness must be greater than zero")
+        if radius < 0.0:
+            raise RollException("The bend radius can not be negative")
+        self.thickness = thickness
+        self.radius = radius
+        self.frame = frame if frame is not None else Placement()
+        points = [tuple(p) for p in points]
+        if len(points) < 2:
+            raise RollException("The roll profile needs at least one line")
+        normals = self._normals(points)
+        weight = sum(n[0] * _len2(_vec2(a, b))
+                     for n, a, b in zip(normals, points[:-1], points[1:]))
+        if weight < 0.0:
+            points.reverse()
+            normals = self._normals(points)
+        self.points, self.normals = points, normals
+        self.dirs = [(-n[1], n[0]) for n in normals]
+        # Offsets of the inside (towards the axis) and outside surfaces.
+        self.innerOffset = -_reference_offset[reference] * thickness
+        self.outerOffset = self.innerOffset + thickness
+        self._buildBends()
+        self.inner = self._side(self.innerOffset)
+        self.outer = self._side(self.outerOffset)
+        for prim in self.inner + self.outer:
+            if min(pt[0] for pt in prim[1:]) < -1e-6:
+                raise RollException("The rolled sheet crosses the roll axis")
+        r_in, r_out = self.inner[0][1][0], self.outer[0][1][0]
+        self.sweep = _sweepAngle([(r_in, 0)], [(r_out, 0)], angle, gap, kfactor)
+        if startMode == "centred":
+            self.start = (360.0 - self.sweep) / 2.0 if self.sweep < 360.0 else 0.0
+        else:
+            self.start = -self.sweep if reversed_ else 0.0
+        self.closed = self.sweep >= 360.0 - 1e-9
+
+    @staticmethod
+    def _normals(pts):
+        normals = []
+        for a, b in zip(pts[:-1], pts[1:]):
+            v = _vec2(a, b)
+            length = _len2(v)
+            if length < eps:
+                raise RollException("The roll profile has a zero length line")
+            normals.append((v[1] / length, -v[0] / length))
+        return normals
+
+    def _buildBends(self):
+        """Bend centre, centre offset and angle at every corner."""
+        self.bends = []
+        trims = [[0.0, 0.0] for _ in self.dirs]
+        for i in range(1, len(self.points) - 1):
+            da, db = self.dirs[i - 1], self.dirs[i]
+            na, nb = self.normals[i - 1], self.normals[i]
+            cross = da[0] * db[1] - da[1] * db[0]
+            cosang = max(-1.0, min(1.0, _dot2(da, db)))
+            angle = math.acos(cosang)
+            if abs(cross) < 1e-12 and cosang > 0:
+                self.bends.append(None)
+                continue
+            if cosang < -1.0 + 1e-9:
+                raise RollException("The roll profile folds back on itself")
+            # Left turns bend around the inside of the sheet.
+            concaveInside = cross > 0.0
+            if concaveInside:
+                dc = self.innerOffset - self.radius
+            else:
+                dc = self.outerOffset + self.radius
+            p = self.points[i]
+            a = _add2(p, na, dc)
+            b = _add2(p, nb, dc)
+            det = da[0] * db[1] - da[1] * db[0]
+            t = ((b[0] - a[0]) * db[1] - (b[1] - a[1]) * db[0]) / det
+            centre = _add2(a, da, t)
+            trimA = abs(_dot2(_vec2(p, centre), da))
+            trimB = abs(_dot2(_vec2(p, centre), db))
+            trims[i - 1][1] = trimA
+            trims[i][0] = trimB
+            self.bends.append({"centre": centre, "dc": dc, "angle": angle,
+                               "concaveInside": concaveInside, "index": i})
+        for i, (t0, t1) in enumerate(trims):
+            length = _len2(_vec2(self.points[i], self.points[i + 1]))
+            if t0 + t1 > length + 1e-7:
+                raise RollException(
+                    "A line of the roll profile is too short for the bend radius")
+        self.trims = trims
+
+    def _side(self, offset):
+        """Lines and arcs of the sheet surface at ``offset``."""
+        prims = []
+        current = _add2(self.points[0], self.normals[0], offset)
+        for bend in self.bends:
+            if bend is None:
+                continue
+            i = bend["index"]
+            centre, dc = bend["centre"], bend["dc"]
+            ta = _add2(centre, self.normals[i - 1], offset - dc)
+            tb = _add2(centre, self.normals[i], offset - dc)
+            if _len2(_vec2(current, ta)) > eps:
+                prims.append(("L", current, ta))
+            rho = abs(offset - dc)
+            if rho > eps:
+                bis = _add2(_vec2(centre, ta), _vec2(centre, tb))
+                k = rho / _len2(bis)
+                mid = _add2(centre, bis, k)
+                prims.append(("A", ta, mid, tb))
+            current = tb
+        end = _add2(self.points[-1], self.normals[-1], offset)
+        if _len2(_vec2(current, end)) > eps:
+            prims.append(("L", current, end))
+        return prims
+
+    @staticmethod
+    def _edge(prim, reverse=False):
+        pts = [Vector(p[0], 0.0, p[1]) for p in prim[1:]]
+        if reverse:
+            pts.reverse()
+        if prim[0] == "L":
+            return Part.LineSegment(pts[0], pts[1]).toShape()
+        return Part.Arc(pts[0], pts[1], pts[2]).toShape()
+
+    def localToShape(self):
+        """Matrix from roll coordinates to shape coordinates."""
+        rot = Placement(Vector(), Rotation(Vector(0, 0, 1), self.start))
+        return self.frame.multiply(rot).toMatrix()
+
+    def solid(self):
+        edges = [self._edge(p) for p in self.inner]
+        edges.append(Part.LineSegment(Vector(self.inner[-1][-1][0], 0, self.inner[-1][-1][1]),
+                                      Vector(self.outer[-1][-1][0], 0, self.outer[-1][-1][1])
+                                      ).toShape())
+        edges += [self._edge(p, True) for p in reversed(self.outer)]
+        edges.append(Part.LineSegment(Vector(self.outer[0][1][0], 0, self.outer[0][1][1]),
+                                      Vector(self.inner[0][1][0], 0, self.inner[0][1][1])
+                                      ).toShape())
+        profile = Part.Face(Part.Wire(edges))
+        shell = profile.revolve(Vector(), Vector(0, 0, 1), self.sweep)
+        shell.transformShape(self.localToShape(), True)
+        return shell
+
+    # -- flat pattern ---------------------------------------------------------------------------
+
+    def straightPieces(self):
+        """(start, end) of every straight part of the inside surface."""
+        pieces = []
+        for i in range(len(self.dirs)):
+            t0, t1 = self.trims[i]
+            p0 = _add2(_add2(self.points[i], self.normals[i], self.innerOffset), self.dirs[i], t0)
+            p1 = _add2(_add2(self.points[i + 1], self.normals[i], self.innerOffset),
+                       self.dirs[i], -t1)
+            pieces.append((p0, p1))
+        return pieces
+
+    def development(self, kfactor):
+        """Pieces of the developed profile, in order.
+
+        Returns a list of ("S", length, start, end, index) for straight
+        parts (points on the neutral surface) and ("B", length, bend)
+        for bends.
+        """
+        t = self.thickness
+        result = []
+        straights = self.straightPieces()
+        for i, (p0, p1) in enumerate(straights):
+            n = self.normals[i]
+            q0, q1 = _add2(p0, n, kfactor * t), _add2(p1, n, kfactor * t)
+            result.append(("S", _len2(_vec2(p0, p1)), q0, q1, i))
+            if i < len(self.bends) and self.bends[i] is not None:
+                bend = self.bends[i]
+                result.append(("B", (self.radius + kfactor * t) * bend["angle"], bend))
+        return result
+
+    def neutralCentroidRadius(self, kfactor):
+        total = moment = 0.0
+        t = self.thickness
+        for piece in self.development(kfactor):
+            if piece[0] == "S":
+                length, q0, q1 = piece[1], piece[2], piece[3]
+                total += length
+                moment += length * (q0[0] + q1[0]) / 2.0
+            else:
+                bend = piece[2]
+                i = bend["index"]
+                centre = bend["centre"]
+                # Neutral arc: radius R + K t from the concave side.
+                sign = -1.0 if bend["concaveInside"] else 1.0
+                rho = self.radius + kfactor * t
+                n0, n1 = self.normals[i - 1], self.normals[i]
+                steps = 16
+                a0 = math.atan2(-sign * n0[1], -sign * n0[0])
+                a1 = math.atan2(-sign * n1[1], -sign * n1[0])
+                da = (a1 - a0 + math.pi) % (2 * math.pi) - math.pi
+                for k in range(steps):
+                    ang = a0 + da * (k + 0.5) / steps
+                    r = centre[0] + rho * math.cos(ang)
+                    total += piece[1] / steps
+                    moment += piece[1] / steps * r
+        return moment / total
+
+    def isSeamFace(self, face):
+        """Is ``face`` (in shape coordinates) one of the faces at the gap?"""
+        if self.closed or not isinstance(face.Surface, Part.Plane):
+            return False
+        inv = self.localToShape().inverse()
+        local = face.transformed(inv)
+        normal = local.Surface.Axis
+        if abs(normal.z) > 1e-6:
+            return False
+        for v in local.Vertexes:
+            # The plane must contain the axis.
+            if abs(v.Point.x * normal.x + v.Point.y * normal.y) > 1e-5:
+                return False
+        c = local.CenterOfMass
+        phi = math.degrees(math.atan2(c.y, c.x)) % 360.0
+        for target in (0.0, self.sweep % 360.0):
+            if min(abs(phi - target), 360.0 - abs(phi - target)) < 1e-4:
+                return True
+        return False
+
+    def _seamIsStart(self, face):
+        local = face.transformed(self.localToShape().inverse())
+        c = local.CenterOfMass
+        phi = math.degrees(math.atan2(c.y, c.x)) % 360.0
+        return min(phi, 360.0 - phi) < 1e-4
+
+    def isSingleSurface(self):
+        return len(self.dirs) == 1 and abs(self.dirs[0][1]) > 1e-9
+
+    def flatStrip(self, seamFace, kfactor, rollKFactor=None):
+        """Developed strip of the roll, unrolled from ``seamFace``.
+
+        Returns (flat solid in shape coordinates, flat face at the origin,
+        bend lines at the origin, list of (bend line, angle)).
+        """
+        t = self.thickness
+        if rollKFactor is None:
+            rollKFactor = kfactor
+        pieces = self.development(kfactor)
+        width = sum(p[1] for p in pieces)
+        length = math.radians(self.sweep) * self.neutralCentroidRadius(rollKFactor)
+        # Bend lines across the strip, in the middle of each bend band.
+        s = 0.0
+        bendLines = []
+        base = None
+        for piece in pieces:
+            if piece[0] == "S" and (base is None or piece[1] > base[0][1]):
+                base = (piece, s)
+            if piece[0] == "B":
+                mid = s + piece[1] / 2.0
+                bend = piece[2]
+                sign = 1.0 if bend["concaveInside"] else -1.0
+                bendLines.append((Part.makeLine(Vector(0, mid, 0), Vector(length, mid, 0)),
+                                  (180.0 - math.degrees(bend["angle"])) * sign))
+            s += piece[1]
+        flat = Part.makeFace(Part.makePolygon([Vector(0, 0, 0), Vector(length, 0, 0),
+                                               Vector(length, width, 0), Vector(0, width, 0),
+                                               Vector(0, 0, 0)]))
+        # Place the strip tangent to the roll at the seam, in the plane of
+        # its longest straight part, going away from the roll.
+        (_kind, _len, q0, q1, idx), s_b = base
+        phi = 0.0 if self._seamIsStart(seamFace) else math.radians(self.sweep)
+        er = Vector(math.cos(phi), math.sin(phi), 0)
+        ez = Vector(0, 0, 1)
+        tau = Vector(-math.sin(phi), math.cos(phi), 0)
+        if self._seamIsStart(seamFace):
+            tau = -tau
+        g = self.dirs[idx]
+        n = self.normals[idx]
+        G = er * g[0] + ez * g[1]
+        N = er * n[0] + ez * n[1]
+        Q = er * q0[0] + ez * q0[1]
+        x0, x1 = 0.0, length
+        if tau.cross(G).dot(N) < 0.0:
+            tau = -tau
+            x0, x1 = -length, 0.0
+        strip = Part.makeFace(Part.makePolygon([Vector(x0, 0, 0), Vector(x1, 0, 0),
+                                                Vector(x1, width, 0), Vector(x0, width, 0),
+                                                Vector(x0, 0, 0)]))
+        solid = strip.translated(Vector(0, 0, -rollKFactor * t)).extrude(Vector(0, 0, t))
+        origin = Q - G * s_b
+        m = Matrix(tau.x, G.x, N.x, origin.x,
+                   tau.y, G.y, N.y, origin.y,
+                   tau.z, G.z, N.z, origin.z,
+                   0, 0, 0, 1)
+        solid.transformShape(m, True)
+        solid.transformShape(self.localToShape(), True)
+        return solid, flat, bendLines
+
+
 def smCreateRollFromSketch(sketch, thickness=1.0, angle=360.0, gap=0.0,
-                           reference="Inside", kfactor=0.5, reversed_=False):
+                           reference="Inside", kfactor=0.5, reversed_=False, radius=0.0):
     """Roll the profile of a sketch around its axis (contour roll).
 
     The roll starts at the sketch plane and turns around the axis by the
-    rolled angle, less the seam gap.
+    rolled angle, less the seam gap.  Corners get bends of inside radius
+    ``radius``.
+    """
+    return rollGeometryFromSketch(sketch, thickness, angle, gap, reference, kfactor,
+                                  reversed_, radius).solid()
+
+
+def rollGeometryFromSketch(sketch, thickness=1.0, angle=360.0, gap=0.0, reference="Inside",
+                           kfactor=0.5, reversed_=False, radius=0.0):
+    points, frame = sketchRollProfile(sketch)
+    return RollGeometry(points, thickness, reference, radius, angle, gap, kfactor,
+                        frame=frame, startMode="sketch", reversed_=reversed_)
+
+
+def rollGeometry(type_="Cylinder", thickness=1.0, diameter=100.0, topDiameter=50.0,
+                 height=100.0, angle=360.0, gap=0.0, reference="Inside", kfactor=0.5):
+    r0 = diameter / 2.0
+    r1 = r0 if type_ == "Cylinder" else topDiameter / 2.0
+    if height <= eps and abs(r1 - r0) <= eps:
+        raise RollException("The height of the roll must be greater than zero")
+    return RollGeometry([(r0, 0.0), (r1, height)], thickness, reference, 0.0, angle, gap,
+                        kfactor)
+
+
+def smCreateRoll(type_="Cylinder", thickness=1.0, diameter=100.0, topDiameter=50.0,
+                 height=100.0, angle=360.0, gap=0.0, reference="Inside", kfactor=0.5):
+    """Create the solid of a rolled cylinder or cone.
+
+    The roll axis is the Z axis and the bottom edge lies at Z = 0.  The
+    opening of the roll (seam gap or the part not rolled when the angle
+    is less than 360 degrees) is centred on the +X axis.
+
+    The seam gap is measured on the neutral surface at the bottom edge,
+    so it is also the gap that is left between the ends of the blank.
     """
     if thickness <= eps:
         raise RollException("The thickness must be greater than zero")
-    points, frame = sketchRollProfile(sketch)
-    inner, outer = _profileFromPoints(points, thickness, reference)
-    sweep = _sweepAngle(inner, outer, angle, gap, kfactor)
-    shell = _revolveProfile(inner, outer, sweep)
-    if reversed_:
-        shell.rotate(Vector(), Vector(0, 0, 1), -sweep)
-    shell.transformShape(frame.toMatrix(), True)
-    return shell
+    if type_ == "Cylinder" or abs(diameter - topDiameter) > eps:
+        _profileLines(type_, diameter, topDiameter, height, thickness, reference)
+    return rollGeometry(type_, thickness, diameter, topDiameter, height, angle, gap,
+                        reference, kfactor).solid()
 
 
 def rollBlankSize(type_="Cylinder", thickness=1.0, diameter=100.0, topDiameter=50.0,
@@ -481,6 +739,76 @@ def unrollFace(face, thickness, kfactor):
     return flat, placement, direction
 
 
+def _unrollSolid(face, thickness, kfactor):
+    flat, placement, direction = unrollFace(face, thickness, kfactor)
+    solid = flat.translated(direction * (-kfactor * thickness)).extrude(direction * thickness)
+    solid.Placement = placement.multiply(solid.Placement)
+    bb = flat.BoundBox
+    return solid, flat.translated(Vector(-bb.XMin, -bb.YMin, 0.0))
+
+
+def findRollObject(obj):
+    """The Rolled Sheet object ``obj`` is built on, if any."""
+    seen = set()
+    stack = [obj]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (tuple, list)):
+            item = item[0] if item else None
+        if item is None or not hasattr(item, "Name") or item.Name in seen:
+            continue
+        seen.add(item.Name)
+        if type(getattr(item, "Proxy", None)).__name__ == "SMRoll":
+            return item
+        for attr in ("BaseFeature", "Base", "baseObject"):
+            value = getattr(item, attr, None)
+            if value is not None:
+                stack.append(value)
+    return None
+
+
+def unfoldRoll(roll, shape, faceName, kfactorFunc):
+    """Flat pattern of a Rolled Sheet, unrolled from one of its seam faces.
+
+    Returns (flat solid in place, flat face at the origin, list of
+    (bend line, bend angle) at the origin).
+    """
+    geo = roll.Proxy.getRollGeometry(roll)
+    face = shape.getElement(faceName)
+    if geo.closed:
+        raise RollException("A closed roll has no seam to unfold from: "
+                            "give it a seam gap or a rolled angle under 360 degrees")
+    if not geo.isSeamFace(face):
+        raise RollException("To unfold a rolled sheet, select one of the two faces "
+                            "at its seam gap")
+    t = geo.thickness
+    insideRadius = min(p[1][0] for p in geo.inner if p[0] == "L") if geo.inner else 0.0
+    rollK = kfactorFunc(max(insideRadius, eps), t)
+    if geo.isSingleSurface():
+        # Cylinder or cone: exact development, holes included.
+        best = None
+        for candidate in shape.Faces:
+            if not isRollFace(candidate):
+                continue
+            try:
+                rollThickness(shape, candidate)
+            except RollException:
+                continue
+            if _RollMapping(candidate, t, 0.0).isInside and (
+                    best is None or candidate.Area > best.Area):
+                best = candidate
+        if best is None:
+            raise RollException("Could not find the inside face of the rolled sheet")
+        solid, flat = _unrollSolid(best, t, rollK)
+        return solid, flat, []
+    bendK = kfactorFunc(geo.radius, t) if any(geo.bends) else rollK
+    if len(geo.dirs) > 1:
+        FreeCAD.Console.PrintMessage(
+            "Rolled sheet with several segments: the strip length is taken on the "
+            "neutral centroid of the profile\n")
+    return geo.flatStrip(face, bendK, rollK)
+
+
 def unrollShape(shape, faceName, kfactorFunc):
     """Flat pattern of a rolled sheet metal shape.
 
@@ -497,11 +825,7 @@ def unrollShape(shape, faceName, kfactorFunc):
     radii = [radius + v * sin_a for v in (vmin, vmax)]
     inside = min(radii) + (0.0 if probe.isInside else -thickness * cos_a)
     kfactor = kfactorFunc(inside, thickness)
-    flat, placement, direction = unrollFace(face, thickness, kfactor)
-    solid = flat.translated(direction * (-kfactor * thickness)).extrude(direction * thickness)
-    solid.Placement = placement.multiply(solid.Placement)
-    bb = flat.BoundBox
-    sketchFace = flat.translated(Vector(-bb.XMin, -bb.YMin, 0.0))
+    solid, sketchFace = _unrollSolid(face, thickness, kfactor)
     return solid, sketchFace, thickness
 
 
@@ -550,6 +874,9 @@ class SMRoll:
             translate("SMRoll", "Sketch with the roll profile (lines) and, optionally, a "
                       "construction line as roll axis. When set, it replaces the "
                       "type, diameters and height", "Property"))
+        SheetMetalTools.smAddLengthProperty(obj, "Radius",
+            translate("SMRoll", "Inside bend radius at the corners of a sketch profile",
+                      "Property"), 1.0)
         SheetMetalTools.smAddBoolProperty(obj, "Reversed",
             translate("SMRoll", "Roll the sketch profile the other way around the axis",
                       "Property"), False)
@@ -567,27 +894,33 @@ class SMRoll:
             fp.setEditorMode(name, 2 if fromSketch else 0)
         fp.setEditorMode("TopDiameter", 0 if fp.RollType == "Cone" and not fromSketch else 2)
         fp.setEditorMode("Reversed", 0 if fromSketch else 2)
+        fp.setEditorMode("Radius", 0 if fromSketch else 2)
 
-    def execute(self, fp):
+    def getRollGeometry(self, fp):
         self.addVerifyProperties(fp)
         if fp.Sketch is not None:
-            fp.Shape = smCreateRollFromSketch(fp.Sketch,
-                                              thickness=fp.Thickness.Value,
-                                              angle=fp.Angle.Value,
-                                              gap=fp.Gap.Value,
-                                              reference=fp.DiameterReference,
-                                              kfactor=fp.KFactor,
-                                              reversed_=fp.Reversed)
-            return
-        fp.Shape = smCreateRoll(type_=fp.RollType,
-                                thickness=fp.Thickness.Value,
-                                diameter=fp.Diameter.Value,
-                                topDiameter=fp.TopDiameter.Value,
-                                height=fp.Height.Value,
-                                angle=fp.Angle.Value,
-                                gap=fp.Gap.Value,
-                                reference=fp.DiameterReference,
-                                kfactor=fp.KFactor)
+            return rollGeometryFromSketch(fp.Sketch,
+                                          thickness=fp.Thickness.Value,
+                                          angle=fp.Angle.Value,
+                                          gap=fp.Gap.Value,
+                                          reference=fp.DiameterReference,
+                                          kfactor=fp.KFactor,
+                                          reversed_=fp.Reversed,
+                                          radius=fp.Radius.Value)
+        if fp.Thickness.Value <= eps:
+            raise RollException("The thickness must be greater than zero")
+        return rollGeometry(type_=fp.RollType,
+                            thickness=fp.Thickness.Value,
+                            diameter=fp.Diameter.Value,
+                            topDiameter=fp.TopDiameter.Value,
+                            height=fp.Height.Value,
+                            angle=fp.Angle.Value,
+                            gap=fp.Gap.Value,
+                            reference=fp.DiameterReference,
+                            kfactor=fp.KFactor)
+
+    def execute(self, fp):
+        fp.Shape = self.getRollGeometry(fp).solid()
 
 
 ###################################################################################################
@@ -630,6 +963,7 @@ if SheetMetalTools.isGuiLoaded():
             SheetMetalTools.taskConnectSpin(obj, self.form.gapSpin, "Gap")
             SheetMetalTools.taskConnectSpin(obj, self.form.kFactorSpin, "KFactor")
             SheetMetalTools.taskConnectCheck(obj, self.form.reversedCheck, "Reversed")
+            SheetMetalTools.taskConnectSpin(obj, self.form.radiusSpin, "Radius")
             self.form.sketchName.setText(obj.Sketch.Label if obj.Sketch is not None else "")
             self.typeChanged()
 
@@ -643,6 +977,8 @@ if SheetMetalTools.isGuiLoaded():
             self.form.topDiameterSpin.setEnabled(isCone)
             self.form.topDiameterLabel.setEnabled(isCone)
             self.form.reversedCheck.setVisible(fromSketch)
+            self.form.radiusSpin.setVisible(fromSketch)
+            self.form.radiusLabel.setVisible(fromSketch)
             self.form.reversedLabel.setVisible(fromSketch)
             self.form.diameterReferenceLabel.setText(
                 translate("SheetMetal", "Sketch line is") if fromSketch
@@ -674,7 +1010,8 @@ if SheetMetalTools.isGuiLoaded():
                     "With a sketch selected, its lines are rolled around its first\n"
                     "construction line (or its vertical axis) like a contour roll.\n"
                     "Without a sketch, a cylinder or cone is created by size.\n"
-                    "Select the inside or outside face and use Unfold\n"
+                    "Corners of the sketch profile get bends like Make Wall.\n"
+                    "Select one of the faces at the seam gap and use Unfold\n"
                     "to get the K-factor based flat blank.",
                 ),
             }

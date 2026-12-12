@@ -162,9 +162,10 @@ class TestRoll(unittest.TestCase):
             roll.Placement.Base = Vector(10, 20, 30)
             doc.recompute()
             self.assertTrue(roll.Shape.isValid())
-            face = rollFaces(roll.Shape)[0]
+            seams = seamFaces(roll)
+            self.assertEqual(len(seams), 2)
             unfold = doc.addObject("Part::FeaturePython", "Unfold")
-            SheetMetalUnfoldCmd.SMUnfold(unfold, roll, [face])
+            SheetMetalUnfoldCmd.SMUnfold(unfold, roll, [seams[0]])
             unfold.GenerateSketch = False
             unfold.MaterialSheet = "_manual"
             unfold.KFactorStandard = "ansi"
@@ -176,8 +177,18 @@ class TestRoll(unittest.TestCase):
                 height=60.0, gap=roll.Gap.Value, kfactor=0.42)
             area = 0.5 * math.radians(angle) * (r_out ** 2 - r_in ** 2)
             self.assertAlmostEqual(unfold.Shape.Volume, area * 1.5, places=2)
+            # Any other face of the roll is refused.
+            unfold.baseObject = (roll, [rollFaces(roll.Shape)[0]])
+            doc.recompute()
+            self.assertIn("Invalid", unfold.State)
         finally:
             FreeCAD.closeDocument(doc.Name)
+
+
+def seamFaces(roll):
+    geo = roll.Proxy.getRollGeometry(roll)
+    shape = roll.Shape.transformed(roll.Placement.toMatrix().inverse())
+    return [f"Face{i + 1}" for i, f in enumerate(shape.Faces) if geo.isSeamFace(f)]
 
 
 class TestRollFromSketch(unittest.TestCase):
@@ -281,3 +292,83 @@ class TestRollFromSketch(unittest.TestCase):
         sketch.movePoint(0, 1, Vector(45, 0, 0))
         self.doc.recompute()
         self.assertNotAlmostEqual(roll.Shape.Volume, volume, places=1)
+
+
+class TestRollBends(unittest.TestCase):
+    def setUp(self):
+        self.doc = FreeCAD.newDocument("RollBendTest")
+
+    def tearDown(self):
+        FreeCAD.closeDocument(self.doc.Name)
+
+    def makeRoll(self, lines, radius=1.0, thickness=2.0, gap=1.0):
+        sketch = makeSketch(self.doc, lines)
+        roll = self.doc.addObject("Part::FeaturePython", "Roll")
+        SheetMetalRoll.SMRoll(roll)
+        roll.Sketch = sketch
+        roll.Thickness = thickness
+        roll.Radius = radius
+        roll.Gap = gap
+        roll.KFactor = 0.4
+        self.doc.recompute()
+        return roll
+
+    def test_corners_get_bends(self):
+        roll = self.makeRoll([((50, 0), (50, 60)), ((50, 60), (60, 60)), ((60, 60), (60, 70))])
+        self.assertTrue(roll.Shape.isValid())
+        kinds = [type(f.Surface).__name__ for f in roll.Shape.Faces]
+        self.assertEqual(kinds.count("Toroid"), 4)
+        # Bends are tangent: no sharp edge between a bend and its walls.
+        geo = roll.Proxy.getRollGeometry(roll)
+        self.assertEqual(sum(1 for b in geo.bends if b is not None), 2)
+
+    def test_strip_width_uses_bend_allowance(self):
+        t, r, k = 2.0, 1.0, 0.4
+        roll = self.makeRoll([((50, 0), (50, 60)), ((50, 60), (60, 60)), ((60, 60), (60, 70))],
+                             radius=r, thickness=t)
+        seam = seamFaces(roll)[0]
+        solid, flat, bends = SheetMetalRoll.unfoldRoll(roll, roll.Shape, seam, constantK(k))
+        expected_width = 80.0 - 2 * (t + r) - 2 * r + math.pi * (r + k * t)
+        self.assertAlmostEqual(flat.BoundBox.YLength, expected_width, places=6)
+        self.assertEqual(len(bends), 2)
+        self.assertEqual(sorted(abs(round(a)) for _l, a in bends), [90, 90])
+        self.assertTrue(solid.isValid())
+        self.assertAlmostEqual(solid.Volume, flat.Area * t, places=3)
+        # The strip starts at the seam face.
+        self.assertLess(solid.distToShape(roll.Shape.getElement(seam))[0], 1e-6)
+
+    def test_only_seam_faces_unfold(self):
+        roll = self.makeRoll([((50, 0), (50, 60)), ((50, 60), (60, 60))])
+        seams = seamFaces(roll)
+        self.assertEqual(len(seams), 2)
+        for i, face in enumerate(roll.Shape.Faces):
+            name = f"Face{i + 1}"
+            if name in seams:
+                SheetMetalRoll.unfoldRoll(roll, roll.Shape, name, constantK(0.5))
+            else:
+                with self.assertRaises(SheetMetalRoll.RollException):
+                    SheetMetalRoll.unfoldRoll(roll, roll.Shape, name, constantK(0.5))
+
+    def test_closed_roll_has_no_seam(self):
+        roll = self.makeRoll([((50, 0), (50, 60))], gap=0.0)
+        self.assertEqual(seamFaces(roll), [])
+        with self.assertRaises(SheetMetalRoll.RollException):
+            SheetMetalRoll.unfoldRoll(roll, roll.Shape, "Face1", constantK(0.5))
+
+    def test_radius_too_large(self):
+        sketch = makeSketch(self.doc, [((50, 0), (50, 60)), ((50, 60), (53, 60))])
+        with self.assertRaises(SheetMetalRoll.RollException):
+            SheetMetalRoll.smCreateRollFromSketch(sketch, thickness=2.0, radius=5.0)
+
+    def test_unfold_command_on_bent_roll(self):
+        import SheetMetalUnfoldCmd
+
+        roll = self.makeRoll([((50, 0), (50, 60)), ((50, 60), (60, 60)), ((60, 60), (60, 70))])
+        unfold = self.doc.addObject("Part::FeaturePython", "Unfold")
+        SheetMetalUnfoldCmd.SMUnfold(unfold, roll, [seamFaces(roll)[1]])
+        unfold.GenerateSketch = False
+        unfold.MaterialSheet = "_manual"
+        unfold.KFactor = 0.4
+        self.doc.recompute()
+        self.assertTrue(unfold.Shape.isValid())
+        self.assertNotIn("Invalid", unfold.State)

@@ -601,21 +601,54 @@ class SMUnfold:
             sheet = FreeCAD.ActiveDocument.getObjectsByLabel(obj.MaterialSheet)[0]
         return BendAllowanceCalculator.from_spreadsheet(sheet).get_k_factor
 
-    def rollUnfolder(self, obj, baseObject, baseFace):
-        """Unroll a cylindrical or conical sheet (see SheetMetalRoll)."""
+    def rollUnfolder(self, obj, baseObject, baseFace, roll=None):
+        """Unroll a rolled sheet (see SheetMetalRoll).
+
+        Rolled Sheet objects unfold from a face at their seam gap; other
+        cylindrical or conical sheets unfold from their inside or outside
+        face.
+        """
         FreeCAD.Console.PrintMessage("Using roll unfolding system\n")
         shape = baseObject.Shape.transformed(baseObject.Placement.toMatrix().inverse())
-        solid, flatFace, _thickness = SheetMetalRoll.unrollShape(
-            shape, baseFace, self.rollKFactorFunction(obj))
+        kfactorFunc = self.rollKFactorFunction(obj)
+        if roll is not None:
+            solid, flatFace, bends = SheetMetalRoll.unfoldRoll(
+                roll, shape, baseFace, kfactorFunc)
+        else:
+            solid, flatFace, _thickness = SheetMetalRoll.unrollShape(
+                shape, baseFace, kfactorFunc)
+            bends = []
         sketches = []
-        if obj.GenerateSketch:
-            if NewUnfolderAvailable:
-                edges = SheetMetalRoll.flatPatternEdges(flatFace)
-                sketches.append(SheetMetalNewUnfolder.SketchExtraction.edges_to_sketch_object(
-                    edges, f"{obj.Label}_Sketch", obj.UnfoldSketches, obj.Proxy.SketchColor))
-            else:
-                SMLogger.warning(translate("SheetMetal",
-                    "The flat sketch of a rolled sheet needs the networkx package\n"))
+        if not obj.GenerateSketch:
+            return solid, sketches
+        if not NewUnfolderAvailable:
+            SMLogger.warning(translate("SheetMetal",
+                "The flat sketch of a rolled sheet needs the networkx package\n"))
+            return solid, sketches
+        extraction = SheetMetalNewUnfolder.SketchExtraction
+        edges = SheetMetalRoll.flatPatternEdges(flatFace)
+        bendEdges = [line for line, _angle in bends]
+        if not obj.SeparateSketchLayers:
+            edges = edges + bendEdges
+        sketches.append(extraction.edges_to_sketch_object(
+            edges, f"{obj.Label}_Sketch", obj.UnfoldSketches, obj.Proxy.SketchColor))
+        if obj.SeparateSketchLayers and bendEdges:
+            bendSketch = extraction.edges_to_sketch_object(
+                bendEdges, f"{obj.Label}_Sketch_Bends", obj.UnfoldSketches,
+                obj.Proxy.BendLineColor)
+            if FreeCAD.GuiUp:
+                bendSketch.ViewObject.DrawStyle = "Dashdot"
+            sketches.append(bendSketch)
+        if bends and getattr(obj, "ShowBendAngles", False):
+            infos = [SheetMetalNewUnfolder.BendInfo(line, angle, 0.0) for line, angle in bends]
+            labels = SheetMetalNewUnfolder.getBendLabels(infos, obj.FontSize.Value)
+            if labels.Edges:
+                labelSketch = extraction.edges_to_sketch_object(
+                    labels.Edges, f"{obj.Label}_Sketch_Bend_Labels", obj.UnfoldSketches,
+                    obj.Proxy.BendLabelColor)
+                if FreeCAD.GuiUp:
+                    labelSketch.ViewObject.PointSize = 0
+                sketches.append(labelSketch)
         return solid, sketches
 
     def execute(self, fp):
@@ -629,8 +662,12 @@ class SMUnfold:
         baseObj, baseFace = SheetMetalTools.smGetSubElementName(fp.baseObject[1][0])
         if baseObj is None:
             baseObj = fp.baseObject[0]
-        if SheetMetalRoll.isRollFace(baseObj.Shape.getElement(baseFace)):
-            # Rolled sheets have no flat root face: unroll the
+        roll = SheetMetalRoll.findRollObject(baseObj)
+        if roll is not None:
+            # Rolled sheets unfold from a face at their seam gap.
+            shape, sketches = self.rollUnfolder(fp, baseObj, baseFace, roll)
+        elif SheetMetalRoll.isRollFace(baseObj.Shape.getElement(baseFace)):
+            # Other rolled shells have no flat root face: unroll the
             # selected cylindrical or conical face instead.
             shape, sketches = self.rollUnfolder(fp, baseObj, baseFace)
         elif not NewUnfolderAvailable or SheetMetalTools.use_old_unfolder():
@@ -1065,7 +1102,7 @@ if SheetMetalTools.isGuiLoaded():
                         "SheetMetal",
                         "Flatten folded sheet metal object.\n"
                         "1. Select flat face on sheetmetal shape\n"
-                        "   (or the inside/outside face of a rolled sheet).\n"
+                        "   (or a face at the seam gap of a rolled sheet).\n"
                         "2. Change parameters from task Panel to create "
                         "unfold Shape & Flatten drawing.",
                         ),
