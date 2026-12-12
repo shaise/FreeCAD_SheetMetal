@@ -115,16 +115,167 @@ def smCreateRoll(type_="Cylinder", thickness=1.0, diameter=100.0, topDiameter=50
     if thickness <= eps:
         raise RollException("The thickness must be greater than zero")
     inner, outer = _profileLines(type_, diameter, topDiameter, height, thickness, reference)
+    inner, outer = list(inner), list(outer)
+    sweep = _sweepAngle(inner, outer, angle, gap, kfactor)
+    shell = _revolveProfile(inner, outer, sweep)
+    if sweep < 360.0:
+        shell.rotate(Vector(), Vector(0, 0, 1), (360.0 - sweep) / 2.0)
+    return shell
+
+
+def _offsetPolyline(points, normals, distance):
+    """Offset an open (r, z) polyline, joining segments at sharp corners."""
+    def add(p, n, d):
+        return (p[0] + d * n[0], p[1] + d * n[1])
+
+    result = [add(points[0], normals[0], distance)]
+    for i in range(1, len(points) - 1):
+        n0, n1 = normals[i - 1], normals[i]
+        a = add(points[i], n0, distance)
+        b = add(points[i], n1, distance)
+        # Directions of the two offset lines.
+        d0 = (-n0[1], n0[0])
+        d1 = (-n1[1], n1[0])
+        det = d0[0] * d1[1] - d0[1] * d1[0]
+        if abs(det) < 1e-12:
+            result.append(b)
+            continue
+        t = ((b[0] - a[0]) * d1[1] - (b[1] - a[1]) * d1[0]) / det
+        result.append((a[0] + t * d0[0], a[1] + t * d0[1]))
+    result.append(add(points[-1], normals[-1], distance))
+    return result
+
+
+def _profileFromPoints(points, thickness, reference):
+    """Inner and outer polylines of a sheet whose reference surface is
+    the (r, z) polyline ``points``.
+
+    The outside of the sheet is the side away from the axis.  Segments
+    square to the axis (flat rings) take the side of the rest of the
+    profile.
+    """
+    points = [tuple(p) for p in points]
+    if len(points) < 2:
+        raise RollException("The roll profile needs at least one line")
+
+    def normals_of(pts):
+        normals = []
+        for (r0, z0), (r1, z1) in zip(pts[:-1], pts[1:]):
+            length = math.hypot(r1 - r0, z1 - z0)
+            if length < eps:
+                raise RollException("The roll profile has a zero length line")
+            normals.append(((z1 - z0) / length, -(r1 - r0) / length))
+        return normals
+
+    normals = normals_of(points)
+    weight = sum(n[0] * math.hypot(b[0] - a[0], b[1] - a[1])
+                 for n, a, b in zip(normals, points[:-1], points[1:]))
+    if weight < 0.0:
+        points.reverse()
+        normals = normals_of(points)
+    shift = -_reference_offset[reference] * thickness
+    inner = _offsetPolyline(points, normals, shift)
+    outer = _offsetPolyline(points, normals, shift + thickness)
+    if min(r for r, _z in inner + outer) < -eps:
+        raise RollException("The rolled sheet crosses the roll axis")
+    return inner, outer
+
+
+def _revolveProfile(inner, outer, sweep):
+    pts = [Vector(r, 0.0, z) for r, z in inner + list(reversed(outer))]
+    profile = Part.Face(Part.makePolygon(pts + [pts[0]]))
+    return profile.revolve(Vector(), Vector(0, 0, 1), sweep)
+
+
+def _sweepAngle(inner, outer, angle, gap, kfactor):
     neutral_r0 = inner[0][0] + kfactor * (outer[0][0] - inner[0][0])
+    if gap > 0.0 and neutral_r0 <= eps:
+        raise RollException("The seam gap needs a profile start away from the axis")
     gap_angle = math.degrees(gap / neutral_r0) if gap > 0.0 else 0.0
     sweep = min(angle, 360.0) - gap_angle
     if sweep <= 0.0:
         raise RollException("The seam gap is larger than the rolled length")
-    pts = [Vector(r, 0.0, z) for r, z in (inner[0], inner[1], outer[1], outer[0])]
-    profile = Part.Face(Part.makePolygon(pts + [pts[0]]))
-    shell = profile.revolve(Vector(), Vector(0, 0, 1), sweep)
-    if sweep < 360.0:
-        shell.rotate(Vector(), Vector(0, 0, 1), (360.0 - sweep) / 2.0)
+    return sweep
+
+
+def sketchRollProfile(sketch):
+    """Read a roll profile from a sketch.
+
+    The profile is an open chain of straight lines.  The roll axis is
+    the first construction line of the sketch, or the sketch's vertical
+    axis when there is none.
+
+    Returns (list of (r, z) points, Placement of the roll frame): the
+    frame's Z axis is the roll axis and its XZ plane is the sketch plane,
+    with +X on the side of the profile.
+    """
+    placement = sketch.Placement
+    rotation = placement.Rotation
+    axis_point = axis_dir = None
+    for i, geo in enumerate(sketch.Geometry):
+        if isinstance(geo, Part.LineSegment) and sketch.getConstruction(i):
+            axis_point = placement.multVec(geo.StartPoint)
+            axis_dir = rotation.multVec(geo.EndPoint - geo.StartPoint)
+            break
+    if axis_point is None:
+        axis_point = placement.Base
+        axis_dir = rotation.multVec(Vector(0, 1, 0))
+    if axis_dir.Length < eps:
+        raise RollException("The roll axis has zero length")
+    axis_dir = Vector(axis_dir).normalize()
+    edges = sketch.Shape.Edges
+    if not edges:
+        raise RollException("The sketch has no profile")
+    for edge in edges:
+        if edge.Curve.TypeId != "Part::GeomLine":
+            raise RollException("Only straight lines are supported in a roll profile")
+    chains = Part.sortEdges(edges)
+    if len(chains) != 1:
+        raise RollException("The roll profile must be one connected chain of lines")
+    wire = Part.Wire(chains[0])
+    if wire.isClosed():
+        raise RollException("The roll profile must be open")
+    vertexes = [v.Point for v in wire.OrderedVertexes]
+    # Merge collinear lines so a straight run gives one face.
+    points3d = [vertexes[0]]
+    for i in range(1, len(vertexes) - 1):
+        a = (vertexes[i] - points3d[-1])
+        b = (vertexes[i + 1] - vertexes[i])
+        if a.cross(b).Length > 1e-9 * a.Length * b.Length:
+            points3d.append(vertexes[i])
+    points3d.append(vertexes[-1])
+    normal = rotation.multVec(Vector(0, 0, 1))
+    x_dir = normal.cross(axis_dir)
+    radii = [(p - axis_point).dot(x_dir) for p in points3d]
+    if sum(radii) < 0.0:
+        x_dir = -x_dir
+        radii = [-r for r in radii]
+    if min(radii) < -1e-6:
+        raise RollException("The roll profile must lie on one side of the axis")
+    # Turn towards the sketch normal (towards the viewer of the sketch).
+    if axis_dir.cross(x_dir).dot(normal) < 0.0:
+        axis_dir = -axis_dir
+    points = [(r, (p - axis_point).dot(axis_dir)) for r, p in zip(radii, points3d)]
+    frame = Placement(axis_point, Rotation(x_dir, axis_dir.cross(x_dir), axis_dir, "ZXY"))
+    return points, frame
+
+
+def smCreateRollFromSketch(sketch, thickness=1.0, angle=360.0, gap=0.0,
+                           reference="Inside", kfactor=0.5, reversed_=False):
+    """Roll the profile of a sketch around its axis (contour roll).
+
+    The roll starts at the sketch plane and turns around the axis by the
+    rolled angle, less the seam gap.
+    """
+    if thickness <= eps:
+        raise RollException("The thickness must be greater than zero")
+    points, frame = sketchRollProfile(sketch)
+    inner, outer = _profileFromPoints(points, thickness, reference)
+    sweep = _sweepAngle(inner, outer, angle, gap, kfactor)
+    shell = _revolveProfile(inner, outer, sweep)
+    if reversed_:
+        shell.rotate(Vector(), Vector(0, 0, 1), -sweep)
+    shell.transformShape(frame.toMatrix(), True)
     return shell
 
 
@@ -395,6 +546,13 @@ class SMRoll:
                       "Property"), 1.0)
         SheetMetalTools.smAddFloatProperty(obj, "KFactor",
             translate("SMRoll", "K-factor (ANSI) used to place the seam gap", "Property"), 0.5)
+        SheetMetalTools.smAddProperty(obj, "App::PropertyLink", "Sketch",
+            translate("SMRoll", "Sketch with the roll profile (lines) and, optionally, a "
+                      "construction line as roll axis. When set, it replaces the "
+                      "type, diameters and height", "Property"))
+        SheetMetalTools.smAddBoolProperty(obj, "Reversed",
+            translate("SMRoll", "Roll the sketch profile the other way around the axis",
+                      "Property"), False)
 
     def getElementMapVersion(self, _fp, ver, _prop, restored):
         if not restored:
@@ -402,11 +560,25 @@ class SMRoll:
         return None
 
     def onChanged(self, fp, prop):
-        if prop == "RollType" and hasattr(fp, "TopDiameter"):
-            fp.setEditorMode("TopDiameter", 0 if fp.RollType == "Cone" else 2)
+        if prop not in ("RollType", "Sketch") or not hasattr(fp, "Reversed"):
+            return
+        fromSketch = fp.Sketch is not None
+        for name in ("RollType", "Diameter", "Height"):
+            fp.setEditorMode(name, 2 if fromSketch else 0)
+        fp.setEditorMode("TopDiameter", 0 if fp.RollType == "Cone" and not fromSketch else 2)
+        fp.setEditorMode("Reversed", 0 if fromSketch else 2)
 
     def execute(self, fp):
         self.addVerifyProperties(fp)
+        if fp.Sketch is not None:
+            fp.Shape = smCreateRollFromSketch(fp.Sketch,
+                                              thickness=fp.Thickness.Value,
+                                              angle=fp.Angle.Value,
+                                              gap=fp.Gap.Value,
+                                              reference=fp.DiameterReference,
+                                              kfactor=fp.KFactor,
+                                              reversed_=fp.Reversed)
+            return
         fp.Shape = smCreateRoll(type_=fp.RollType,
                                 thickness=fp.Thickness.Value,
                                 diameter=fp.Diameter.Value,
@@ -432,7 +604,8 @@ if SheetMetalTools.isGuiLoaded():
             return os.path.join(icons_path, "SheetMetal_Roll.svg")
 
         def claimChildren(self):
-            return []
+            sketch = getattr(self.Object, "Sketch", None)
+            return [sketch] if sketch is not None else []
 
         def getTaskPanel(self, obj):
             return SMRollTaskPanel(obj)
@@ -456,12 +629,24 @@ if SheetMetalTools.isGuiLoaded():
             SheetMetalTools.taskConnectSpin(obj, self.form.angleSpin, "Angle")
             SheetMetalTools.taskConnectSpin(obj, self.form.gapSpin, "Gap")
             SheetMetalTools.taskConnectSpin(obj, self.form.kFactorSpin, "KFactor")
+            SheetMetalTools.taskConnectCheck(obj, self.form.reversedCheck, "Reversed")
+            self.form.sketchName.setText(obj.Sketch.Label if obj.Sketch is not None else "")
             self.typeChanged()
 
         def typeChanged(self, _value=None):
+            fromSketch = self.obj.Sketch is not None
             isCone = self.form.rollType.currentIndex() == roll_types.index("Cone")
+            for name in ("rollType", "diameterSpin", "heightSpin", "topDiameterSpin"):
+                getattr(self.form, name).setVisible(not fromSketch)
+            for name in ("rollTypeLabel", "diameterLabel", "heightLabel", "topDiameterLabel"):
+                getattr(self.form, name).setVisible(not fromSketch)
             self.form.topDiameterSpin.setEnabled(isCone)
             self.form.topDiameterLabel.setEnabled(isCone)
+            self.form.reversedCheck.setVisible(fromSketch)
+            self.form.reversedLabel.setVisible(fromSketch)
+            self.form.diameterReferenceLabel.setText(
+                translate("SheetMetal", "Sketch line is") if fromSketch
+                else translate("SheetMetal", "Diameters measured on"))
 
         def isAllowedAlterSelection(self):
             return True
@@ -485,14 +670,22 @@ if SheetMetalTools.isGuiLoaded():
                 "Accel": "R, L",
                 "ToolTip": translate(
                     "SheetMetal",
-                    "Create a rolled cylinder or cone.\n"
-                    "Select its inside or outside face and use Unfold\n"
+                    "Create a rolled sheet.\n"
+                    "With a sketch selected, its lines are rolled around its first\n"
+                    "construction line (or its vertical axis) like a contour roll.\n"
+                    "Without a sketch, a cylinder or cone is created by size.\n"
+                    "Select the inside or outside face and use Unfold\n"
                     "to get the K-factor based flat blank.",
                 ),
             }
 
         def Activated(self):
             doc = FreeCAD.ActiveDocument
+            sketch = None
+            for sel in Gui.Selection.getSelection():
+                if SheetMetalTools.smIsSketchObject(sel):
+                    sketch = sel
+                    break
             doc.openTransaction("Roll")
             activeBody = Gui.ActiveDocument.ActiveView.getActiveObject("pdbody")
             if activeBody is not None:
@@ -502,6 +695,9 @@ if SheetMetalTools.isGuiLoaded():
                 obj = doc.addObject("Part::FeaturePython", "Roll")
             SMRoll(obj)
             SMRollViewProvider(obj.ViewObject)
+            if sketch is not None:
+                obj.Sketch = sketch
+                sketch.ViewObject.Visibility = False
             doc.recompute()
             dialog = SMRollTaskPanel(obj)
             SheetMetalTools.updateTaskTitleIcon(dialog)
