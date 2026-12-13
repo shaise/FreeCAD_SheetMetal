@@ -915,6 +915,11 @@ if SheetMetalTools.isGuiLoaded():
                 return False
             if not self.checkBendCutsValid():
                 return False
+            # The Unfold feature in the Body of a rolled sheet follows the
+            # K-factor settings chosen here.
+            feature = self.obj.Document.getObject(getattr(self.obj, "BodyUnfoldFeature", ""))
+            if feature is not None:
+                SheetMetalRoll.copyUnfoldSettings(self.obj, feature)
             self.recomputeObject(True)
             self.obj.ViewObject.Transparency = self.obj.Proxy.UnfoldTransparency
             SheetMetalTools.taskSaveDefaults(self.obj, smUnfoldDefaultVars)
@@ -1109,6 +1114,9 @@ if SheetMetalTools.isGuiLoaded():
             newObj.Label = label
             SMUnfold(newObj, selobj, sel.SubElementNames)
             SMUnfoldViewProvider(newObj.ViewObject)
+            # A rolled sheet in a Body also gets an Unfold feature at the
+            # tip, to work on the flat and Refold it inside the Body.
+            SheetMetalRoll.addUnfoldFeature(newObj, selobj, sel.SubElementNames[0])
             SheetMetalTools.smAddNewObject(selobj, newObj, activeBody, SMUnfoldTaskPanel)
 
         def IsActive(self):

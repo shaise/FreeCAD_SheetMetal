@@ -451,3 +451,48 @@ class TestRefold(unittest.TestCase):
                                    delta=roll.Shape.Volume * 1e-5)
         finally:
             FreeCAD.closeDocument(doc.Name)
+
+    def test_unfold_and_refold_inside_a_body(self):
+        import SheetMetalUnfoldCmd
+
+        doc = FreeCAD.newDocument("BodyRefoldTest")
+        try:
+            body = doc.addObject("PartDesign::Body", "Body")
+            roll = body.newObject("PartDesign::FeaturePython", "Roll")
+            SheetMetalRoll.SMRoll(roll)
+            roll.Thickness = 2.0
+            doc.recompute()
+            face = rollFaces(roll.Shape)[0]
+            unfold = doc.addObject("Part::FeaturePython", "Unfold")
+            SheetMetalUnfoldCmd.SMUnfold(unfold, roll, [face])
+            unfold.GenerateSketch = False
+            unfold.MaterialSheet = "_manual"
+            unfold.KFactor = 0.5
+            feature = body.newObject("PartDesign::FeaturePython", "UnfoldFeature")
+            SheetMetalRoll.SMUnfoldFeature(feature, face, unfold)
+            doc.recompute()
+            self.assertIs(body.Tip, feature)
+            self.assertIs(feature.BaseFeature, roll)
+            self.assertAlmostEqual(feature.Shape.Volume, unfold.Shape.Volume, places=6)
+            # A PartDesign hole through the flat, square to it.
+            flatFace = max(feature.Shape.Faces, key=lambda f: f.Area)
+            normal = flatFace.normalAt(0, 0)
+            hole = body.newObject("PartDesign::SubtractiveCylinder", "Hole")
+            hole.Radius = 5.0
+            hole.Height = 20.0
+            hole.AttachmentSupport = None
+            hole.Placement = FreeCAD.Placement(flatFace.CenterOfMass - normal * 10.0,
+                                               FreeCAD.Rotation(Vector(0, 0, 1), normal))
+            doc.recompute()
+            self.assertAlmostEqual(feature.Shape.Volume - hole.Shape.Volume,
+                                   25.0 * math.pi * 2.0, delta=1e-3)
+            refold = body.newObject("PartDesign::FeaturePython", "Refold")
+            SheetMetalRoll.SMRefoldFeature(refold, feature)
+            doc.recompute()
+            self.assertIs(body.Tip, refold)
+            self.assertNotIn("Invalid", refold.State)
+            self.assertTrue(refold.Shape.isValid())
+            self.assertAlmostEqual(roll.Shape.Volume - refold.Shape.Volume,
+                                   25.0 * math.pi * 2.0, delta=1e-3)
+        finally:
+            FreeCAD.closeDocument(doc.Name)
