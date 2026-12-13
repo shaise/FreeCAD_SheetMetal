@@ -634,6 +634,9 @@ class SMUnfold:
             bendSketch = extraction.edges_to_sketch_object(
                 bendEdges, f"{obj.Label}_Sketch_Bends", obj.UnfoldSketches,
                 obj.Proxy.BendLineColor)
+            # Same style as the bend lines of the V2 unfolder.
+            if FreeCAD.GuiUp:
+                bendSketch.ViewObject.DrawStyle = "Dashdot"
             sketches.append(bendSketch)
         if bends and getattr(obj, "ShowBendAngles", False):
             infos = [SheetMetalNewUnfolder.BendInfo(line, angle, 0.0) for line, angle in bends]
