@@ -26,3 +26,4 @@ from SMTests.testFolder import TestFolder
 from SMTests.testKfactor import TestKFactor
 from SMTests.testBendCuts import TestBendCuts
 from SMTests.testRoll import TestRoll, TestRollFromSketch, TestRollBends, TestRefold
+from SMTests.testRefold import TestBendRefold

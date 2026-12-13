@@ -747,11 +747,44 @@ def refoldShape(flatShape, rollShape, faceName, kfactorFunc):
     plane = Part.makeFace(wires, "Part::FaceMakerBullseye")
     if len(plane.Faces) != 1:
         raise RollException("The flat shape must be a single piece of sheet")
-    plane = plane.Faces[0]
-    outer = plane.OuterWire
-    holes = [w for w in plane.Wires if not w.isSame(outer)]
-    surfaces = [mapping.offsetSurface(-kfactor * thickness),
-                mapping.offsetSurface((1.0 - kfactor) * thickness)]
+    return wrapFlatFace(plane.Faces[0], mapping, -kfactor * thickness,
+                        (1.0 - kfactor) * thickness)
+
+
+def _wallFace(e0, e1):
+    """Face between two matching edges of the inner and outer surfaces:
+    planar when they lie in one plane (so it merges with the walls of
+    the flat parts next to it), ruled otherwise."""
+    if not e0.isClosed() and not e1.isClosed():
+        try:
+            p0, q0 = e0.Vertexes[0].Point, e0.Vertexes[-1].Point
+            p1, q1 = e1.Vertexes[0].Point, e1.Vertexes[-1].Point
+            if p0.distanceToPoint(e0.valueAt(e0.FirstParameter)) > 1e-7:
+                p0, q0 = q0, p0
+            if p1.distanceToPoint(e1.valueAt(e1.FirstParameter)) > 1e-7:
+                p1, q1 = q1, p1
+            wire = Part.Wire([e0, Part.makeLine(q0, q1), e1, Part.makeLine(p1, p0)])
+            if wire.isClosed() and wire.findPlane(1e-7) is not None:
+                face = Part.Face(wire)
+                if face.isValid() and face.Area > 0.0:
+                    return face
+        except Part.OCCError:
+            pass
+    return Part.makeRuledSurface(e0, e1)
+
+
+def wrapFlatFace(plane, mapping, inner, outer):
+    """Wrap a flat face of the neutral plane onto a curved sheet.
+
+    ``plane`` lies in a plane parallel to XY.  ``mapping.inverse(x, y)``
+    gives the surface parameters of a flat point and
+    ``mapping.offsetSurface(h)`` the surface at ``h`` outside the
+    neutral surface.  The sheet goes from ``inner`` to ``outer`` and its
+    edges are square to the neutral surface.
+    """
+    outer_wire = plane.OuterWire
+    holes = [w for w in plane.Wires if not w.isSame(outer_wire)]
+    surfaces = [mapping.offsetSurface(inner), mapping.offsetSurface(outer)]
 
     def wirePcurves(wire):
         curves = []
@@ -770,7 +803,7 @@ def refoldShape(flatShape, rollShape, faceName, kfactorFunc):
             curves.append(_pcurve(uv))
         return curves
 
-    loops = [wirePcurves(outer)] + [wirePcurves(h) for h in holes]
+    loops = [wirePcurves(outer_wire)] + [wirePcurves(h) for h in holes]
 
     def faceOn(surface):
         wiresOn = [Part.Wire([c.toShape(surface, c.FirstParameter, c.LastParameter)
@@ -786,7 +819,7 @@ def refoldShape(flatShape, rollShape, faceName, kfactorFunc):
         for c in loop:
             e0 = c.toShape(surfaces[0], c.FirstParameter, c.LastParameter)
             e1 = c.toShape(surfaces[1], c.FirstParameter, c.LastParameter)
-            faces.append(Part.makeRuledSurface(e0, e1))
+            faces.append(_wallFace(e0, e1))
     shell = Part.Shell(faces)
     shell.sewShape()
     # Orient all faces the same way (the walls come from loops that run
@@ -916,11 +949,11 @@ class SMRoll:
 
 
 class SMRefold:
-    """Rolls an edited flat pattern of a rolled sheet back onto the roll.
+    """Folds an edited flat pattern back into the part it came from.
 
-    Unfold a cylindrical or conical face, change the flat (holes,
-    cutouts...), then Refold: the outline of the flat is wrapped back on
-    the roll with the same K-factor the Unfold used.
+    Unfold a sheet metal part (or a rolled sheet), change the flat
+    (holes, cutouts, tabs...), then Refold: the flat is bent back with
+    the same K-factor the Unfold used.
     """
 
     def __init__(self, obj, flat, unfold):
@@ -934,7 +967,7 @@ class SMRefold:
             translate("SMRefold", "Flat sheet to roll back (the Unfold, or a feature "
                       "made on it)", "Property"))
         SheetMetalTools.smAddProperty(obj, "App::PropertyLink", "Unfold",
-            translate("SMRefold", "Unfold of a rolled sheet the flat comes from",
+            translate("SMRefold", "Unfold the flat comes from",
                       "Property"))
 
     def getElementMapVersion(self, _fp, ver, _prop, restored):
@@ -951,8 +984,20 @@ class SMRefold:
         if baseObj is None:
             baseObj = unfold.baseObject[0]
         rollShape = baseObj.Shape.transformed(baseObj.Placement.toMatrix().inverse())
-        kfactorFunc = unfold.Proxy.rollKFactorFunction(unfold)
-        fp.Shape = refoldShape(fp.Flat.Shape, rollShape, baseFace, kfactorFunc)
+        if isRollPart(baseObj, rollShape, baseFace):
+            kfactorFunc = unfold.Proxy.rollKFactorFunction(unfold)
+            fp.Shape = refoldShape(fp.Flat.Shape, rollShape, baseFace, kfactorFunc)
+        else:
+            import SheetMetalRefold
+
+            bac = SheetMetalRefold.bendAllowance(unfold, rollShape, baseFace)
+            fp.Shape = SheetMetalRefold.refold(fp.Flat.Shape, rollShape, baseFace, bac)
+
+
+def isRollPart(obj, shape, faceName):
+    """True when the face belongs to a rolled sheet (it is unfolded by
+    unrolling it, not with the bend unfolder)."""
+    return isRollFace(shape.getElement(faceName)) or findObjectOfClass(obj, "SMRoll") is not None
 
 
 def _bodyShape(obj):
@@ -975,10 +1020,10 @@ unfold_feature_settings = ("KFactor", "KFactorStandard", "MaterialSheet")
 class SMUnfoldFeature:
     """Unfold step inside a PartDesign Body.
 
-    The Unfold command keeps making its own flat object; for a rolled
-    sheet in a Body it also adds this feature at the tip, so the flat can
-    be worked on with PartDesign tools (holes, pockets...) and rolled
-    back with a Refold feature.  It takes its K-factor settings from the
+    The Unfold command keeps making its own flat object; when the part
+    is the tip of a Body it also adds this feature at the tip, so the
+    flat can be worked on with PartDesign tools (holes, pockets...) and
+    folded back with a Refold feature.  It takes its K-factor settings from the
     Unfold when the Unfold task is accepted, and they can be edited here
     afterwards.
     """
@@ -992,8 +1037,8 @@ class SMUnfoldFeature:
 
     def addVerifyProperties(self, obj):
         SheetMetalTools.smAddStringProperty(obj, "FaceName",
-            translate("SMUnfoldFeature", "Inside or outside face of the rolled sheet "
-                      "(on the base feature)", "Property"), "")
+            translate("SMUnfoldFeature", "Face of the base feature the flat lies on "
+                      "(for a rolled sheet, its inside or outside face)", "Property"), "")
         SheetMetalTools.smAddFloatProperty(obj, "KFactor",
             translate("SMUnfoldFeature", "K-factor", "Property"), 0.5)
         SheetMetalTools.smAddEnumProperty(obj, "KFactorStandard",
@@ -1012,8 +1057,14 @@ class SMUnfoldFeature:
         self.addVerifyProperties(fp)
         if fp.BaseFeature is None:
             raise RollException("The unfold feature needs a base feature")
-        solid, _flat, _t = unrollShape(_bodyShape(fp.BaseFeature), fp.FaceName,
-                                       _kfactorFunction(fp))
+        shape = _bodyShape(fp.BaseFeature)
+        if isRollPart(fp.BaseFeature, shape, fp.FaceName):
+            solid, _flat, _t = unrollShape(shape, fp.FaceName, _kfactorFunction(fp))
+        else:
+            import SheetMetalRefold
+
+            bac = SheetMetalRefold.bendAllowance(fp, shape, fp.FaceName)
+            solid = SheetMetalRefold.unfoldInPlace(shape, fp.FaceName, bac)
         fp.Shape = solid
 
 
@@ -1025,7 +1076,7 @@ def copyUnfoldSettings(source, target):
 
 
 class SMRefoldFeature:
-    """Refold step inside a PartDesign Body: rolls the (edited) flat at
+    """Refold step inside a PartDesign Body: folds the (edited) flat at
     the tip back, using the face and K-factor of an Unfold feature."""
 
     def __init__(self, obj, unfoldFeature):
@@ -1048,8 +1099,14 @@ class SMRefoldFeature:
         uf = fp.UnfoldFeature
         if fp.BaseFeature is None or uf is None or uf.BaseFeature is None:
             raise RollException("The refold feature needs an unfold feature before it")
-        fp.Shape = refoldShape(_bodyShape(fp.BaseFeature), _bodyShape(uf.BaseFeature),
-                               uf.FaceName, _kfactorFunction(uf))
+        flat, bent = _bodyShape(fp.BaseFeature), _bodyShape(uf.BaseFeature)
+        if isRollPart(uf.BaseFeature, bent, uf.FaceName):
+            fp.Shape = refoldShape(flat, bent, uf.FaceName, _kfactorFunction(uf))
+        else:
+            import SheetMetalRefold
+
+            bac = SheetMetalRefold.bendAllowance(uf, bent, uf.FaceName)
+            fp.Shape = SheetMetalRefold.refold(flat, bent, uf.FaceName, bac)
 
 
 ###################################################################################################
@@ -1228,10 +1285,10 @@ if SheetMetalTools.isGuiLoaded():
                 "MenuText": translate("SheetMetal", "Refold"),
                 "ToolTip": translate(
                     "SheetMetal",
-                    "Roll an unfolded rolled sheet back.\n"
-                    "1. Unfold the inside or outside face of a rolled sheet.\n"
-                    "2. Add holes or cutouts to the flat (or keep it as it is).\n"
-                    "3. Select the flat and use Refold.",
+                    "Fold an unfolded part back.\n"
+                    "1. Unfold the part (in a Body, this also adds an Unfold feature).\n"
+                    "2. Add holes, cutouts or tabs to the flat.\n"
+                    "3. Select the flat (or the Body tip) and use Refold.",
                 ),
             }
 
@@ -1256,7 +1313,7 @@ if SheetMetalTools.isGuiLoaded():
             unfold = findObjectOfClass(flat, "SMUnfold")
             if unfold is None:
                 SheetMetalTools.smWarnDialog(translate(
-                    "SheetMetal", "Select an Unfold of a rolled sheet, or a feature made on it."))
+                    "SheetMetal", "Select an Unfold, or a feature made on it."))
                 return
             doc = FreeCAD.ActiveDocument
             doc.openTransaction("Refold")
@@ -1277,8 +1334,8 @@ if SheetMetalTools.isGuiLoaded():
     Gui.addCommand("SheetMetal_Refold", SMRefoldCommandClass())
 
     def addUnfoldFeature(unfold, selobj, subName):
-        """Add an Unfold feature at the tip of selobj's Body when the face
-        is a face of a rolled sheet. Returns the feature or None.
+        """Add an Unfold feature at the tip of selobj's Body (when selobj
+        is that tip). Returns the feature or None.
 
         The Unfold object (outside the Body) remembers the feature by
         name only: a link would make the Body depend on itself.
@@ -1287,8 +1344,11 @@ if SheetMetalTools.isGuiLoaded():
         _obj, faceName = SheetMetalTools.smGetSubElementName(subName)
         if body is None or body.Tip is not selobj:
             return None
-        if not isRollFace(selobj.Shape.getElement(faceName)):
-            return None
+        if not isRollPart(selobj, selobj.Shape, faceName):
+            try:
+                import SheetMetalNewUnfolder  # noqa: F401 (needs networkx)
+            except ImportError:
+                return None
         feature = body.newObject("PartDesign::FeaturePython", "UnfoldFeature")
         SMUnfoldFeature(feature, faceName, unfold)
         SMUnfoldFeatureViewProvider(feature.ViewObject)
