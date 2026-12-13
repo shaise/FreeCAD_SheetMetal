@@ -91,6 +91,27 @@ In engineering mode, such "non-visually-inspectable" values are not assigned wit
 2. Edit -> Preferences -> SheetMetal 
 3. Select `enabled` in `Engineering UX Mode` field.
 
+# Rolled Sheet, Unfold and Refold features
+
+### Rolled Sheet
+`SheetMetal_Roll` makes rolled sheets: cylinders, cones, and contour rolls revolved from a sketch.
+* Without a selection it makes a cylinder or a cone from its diameters (inside, mean or outside) and height.
+* With a sketch selected, the sketch lines are the profile and its first construction line (or its vertical axis) is the roll axis. Corners of the profile get bends with the inside radius set in the panel.
+* The roll is defined either by its seam gap or by its rolled angle; the other value is computed and shown read-only.
+
+To get the flat blank, select the inside or outside face of a cylindrical or conical part and use Unfold. The blank is computed on the neutral surface with the K-factor of the Unfold (rectangle for cylinders, annular sector for cones).
+
+### Unfold and Refold features in a Body
+When the unfolded face belongs to the tip of a PartDesign Body, Unfold keeps making its separate flat object and also adds an *Unfold feature* to the Body. The flat can then be edited with PartDesign or SheetMetal tools (holes, pockets, extruded cutouts, walls...), and `SheetMetal_Refold` folds it back:
+* planar faces go back with the inverse of the unfold transformation,
+* bend strips (and rolled sheets) are wrapped back with the same bend allowance, so holes across bends are bent with the sheet,
+* material added outside the original flat follows the face or edge it is attached to.
+
+Refold also works outside a Body, on a separate Unfold object or a feature made on it.
+
+### Unfold follows the Body
+With `FollowBody` (on by default) an Unfold object follows the features added to the Body after the selected one. With *Manual update* checked it keeps its flat until `SheetMetal_UnfoldUpdate` is used, which updates all the Unfold objects of the document.
+
 # Installation
 SheetMetal WB can be installed via the [Addon Manager](https://github.com/FreeCAD/FreeCAD-addons) (from Tools menu)
 
