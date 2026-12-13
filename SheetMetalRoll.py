@@ -1014,7 +1014,7 @@ class _BandMapping:
 
     def inverse(self, x, y):
         s, b = self.strip, self.band
-        u = s.phiMid + s.uSign * x / s.refRadius
+        u = s.phi0 + s.uSign * s.xdir * x / s.refRadius
         if b["kind"] == "L":
             return (u, y - b["y0"])
         return (u, b["a0"] + (y - b["y0"]) / b["rho"])
@@ -1075,6 +1075,14 @@ class RollStrip:
         probe = Part.SurfaceOfRevolution(Part.Line(Vector(1, 0, 0), Vector(1, 0, 1)),
                                          Vector(), Vector(0, 0, 1))
         self.uSign = 1.0 if probe.value(0.5, 0.0).y > 0.0 else -1.0
+        # Unfolding from a seam face unrolls the strip from that seam;
+        # otherwise it is tangent to the roll at the middle.
+        self.place = self._seamSide(face) if face is not None else None
+        if self.place is None:
+            self.place = "middle"
+        sweep = math.radians(geo.sweep)
+        self.phi0, self.xdir = {"middle": (self.phiMid, 1.0), "start": (0.0, 1.0),
+                                "end": (sweep, -1.0)}[self.place]
         index = self._bandOfFace(face) if face is not None else None
         if (reference == "Selected face" and index is not None
                 and self.bands[index]["kind"] == "L"):
@@ -1085,6 +1093,7 @@ class RollStrip:
         if self.refRadius <= eps:
             raise RollException("The neutral radius of the roll must be greater than zero")
         self.length = math.radians(geo.sweep) * self.refRadius
+        self.x0 = -self.length / 2.0 if self.place == "middle" else 0.0
         self._frame()
 
     def _addBend(self, bend, y, kfactorFunc):
@@ -1160,12 +1169,33 @@ class RollStrip:
                 return b
         return self.bands[-1]
 
+    def _seamSide(self, face):
+        """"start" or "end" when ``face`` is a seam face of the roll
+        (a planar end of the rolled angle), else None."""
+        geo = self.geo
+        if geo.closed or face.Surface.TypeId != "Part::GeomPlane":
+            return None
+        local = face.transformed(geo.localToShape().inverse())
+        normal = local.Surface.Axis
+        if abs(normal.z) > 1e-6:
+            return None
+        if any(abs(v.Point.x * normal.x + v.Point.y * normal.y) > 1e-5
+               for v in local.Vertexes):
+            return None
+        c = local.CenterOfMass
+        phi = math.degrees(math.atan2(c.y, c.x)) % 360.0
+        for side, target in (("start", 0.0), ("end", geo.sweep % 360.0)):
+            if min(abs(phi - target), 360.0 - abs(phi - target)) < 1e-4:
+                return side
+        return None
+
     def _frame(self):
         """Matrix from strip coordinates to roll coordinates.
 
-        The strip is tangent to the reference band (or to the band at
-        the middle of the strip) at the middle of the rolled angle; z is
-        the outward normal of that band.
+        In the middle placement the strip is tangent to the reference
+        band (or the widest straight band) at the middle of the rolled
+        angle.  From a seam, it starts at the seam and goes away from
+        the roll, in the plane tangent to that band at the seam.
         """
         if self.refBand is not None:
             band = self.bands[self.refBand]
@@ -1178,9 +1208,10 @@ class RollStrip:
         h = 1e-4
         p = m.point(0.0, y)
         ex = (m.point(h, y) - m.point(-h, y)).normalize()
+        if self.place != "middle":
+            ex = -ex
         ey = (m.point(0.0, y + h) - m.point(0.0, y - h)).normalize()
         ez = ex.cross(ey)
-        self.zNeutral = band["k"] * self.thickness
         origin = p - ey * y
         self.matrix = Matrix(ex.x, ey.x, ez.x, origin.x,
                              ex.y, ey.y, ez.y, origin.y,
@@ -1188,13 +1219,16 @@ class RollStrip:
                              0, 0, 0, 1)
         # The material of the reference band lies from -k t to (1 - k) t
         # along its outward normal; ez may point the other way.
-        n = band["n"] if band["kind"] == "L" else None
-        if n is not None:
-            phi = self.phiMid
-            outward = Vector(n[0] * math.cos(phi), n[0] * math.sin(phi), n[1])
-            self.zSign = 1.0 if ez.dot(outward) > 0.0 else -1.0
-        else:
-            self.zSign = 1.0
+        n = band["n"]
+        outward = Vector(n[0] * math.cos(self.phi0), n[0] * math.sin(self.phi0), n[1])
+        self.zSign = 1.0 if ez.dot(outward) > 0.0 else -1.0
+        # Sketches show the strip with the top of the roll up: "up" is
+        # the global axis closest to the roll axis.
+        rot = self.geo.localToShape().submatrix(3)
+        axis = rot.multVec(Vector(0, 0, 1))
+        up = max((Vector(0, 0, 1), Vector(0, 1, 0), Vector(1, 0, 0)),
+                 key=lambda d: abs(axis.dot(d)))
+        self.flipY = rot.multVec(ey).dot(up) < -1e-9
 
     def toShape(self):
         """Matrix from strip coordinates to shape coordinates."""
@@ -1204,9 +1238,9 @@ class RollStrip:
         """(flat solid in shape coordinates, flat face at the origin,
         list of (bend line at the origin, bend angle))."""
         t, k = self.thickness, self.baseBand["k"]
-        x0 = -self.length / 2.0
+        x0, x1 = self.x0, self.x0 + self.length
         face = Part.makeFace(Part.makePolygon([
-            Vector(x0, 0, 0), Vector(-x0, 0, 0), Vector(-x0, self.width, 0),
+            Vector(x0, 0, 0), Vector(x1, 0, 0), Vector(x1, self.width, 0),
             Vector(x0, self.width, 0), Vector(x0, 0, 0)]))
         if self.zSign > 0:
             solid = face.translated(Vector(0, 0, -k * t)).extrude(Vector(0, 0, t))
@@ -1219,6 +1253,8 @@ class RollStrip:
             if b["kind"] != "A":
                 continue
             mid = (b["y0"] + b["y1"]) / 2.0
+            if self.flipY:
+                mid = self.width - mid
             sign = 1.0 if b["concave"] else -1.0
             bends.append((Part.makeLine(Vector(0, mid, 0), Vector(self.length, mid, 0)),
                           (180.0 - math.degrees(b["angle"])) * sign))
@@ -1267,11 +1303,28 @@ def rollStrip(obj, shape, faceName, kfactorFunc):
     if roll is None:
         return None
     geo = roll.Proxy.getRollGeometry(roll)
-    if not any(b is not None for b in geo.bends):
-        return None
     reference = getattr(roll, "UnrollReference", "Selected face")
     face = shape.getElement(faceName) if faceName else None
+    if not any(b is not None for b in geo.bends):
+        # A single cylinder or cone unrolls exactly from its own face; a
+        # cylinder unrolled from a seam face is the same strip.
+        cylinder = all(abs(d[0]) < 1e-9 for d in geo.dirs)
+        if face is None or not cylinder:
+            return None
+        strip = RollStrip(geo, kfactorFunc, reference, face)
+        return strip if strip.place != "middle" else None
     return RollStrip(geo, kfactorFunc, reference, face)
+
+
+def _rollFaceFor(shape, faceName):
+    """A roll face to unroll when a seam face of a single cone (or any
+    other face that is not a roll face) was selected."""
+    if isRollFace(shape.getElement(faceName)):
+        return faceName
+    for i, f in enumerate(shape.Faces):
+        if isRollFace(f):
+            return f"Face{i + 1}"
+    return faceName
 
 
 def unrollPart(obj, shape, faceName, kfactorFunc):
@@ -1281,6 +1334,7 @@ def unrollPart(obj, shape, faceName, kfactorFunc):
     if strip is not None:
         solid, face, bends = strip.flat()
         return solid, face, strip.thickness, bends
+    faceName = _rollFaceFor(shape, faceName) if isRolledSheet(obj) else faceName
     solid, face, thickness = unrollShape(shape, faceName, kfactorFunc)
     return solid, face, thickness, []
 
@@ -1289,6 +1343,7 @@ def refoldPart(obj, flatShape, shape, faceName, kfactorFunc):
     strip = rollStrip(obj, shape, faceName, kfactorFunc)
     if strip is not None:
         return strip.refold(flatShape)
+    faceName = _rollFaceFor(shape, faceName) if isRolledSheet(obj) else faceName
     return refoldShape(flatShape, shape, faceName, kfactorFunc)
 
 

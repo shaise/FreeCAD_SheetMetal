@@ -100,7 +100,7 @@ In engineering mode, such "non-visually-inspectable" values are not assigned wit
 * The roll is defined either by its seam gap or by its rolled angle; the other value is computed and shown read-only.
 
 To get the flat blank, select the inside or outside face of a cylindrical or conical part and use Unfold. The blank is computed on the neutral surface with the K-factor of the Unfold (rectangle for cylinders, annular sector for cones).
-A profile with bends unfolds to a single strip: its straight parts plus the bend allowance of every bend, with bend lines in the unfold sketch. The strip length is the rolled angle at the neutral radius of the selected face (`UnrollReference` = *Selected face*) or of the centroid of the profile; parts at other radii are stretched or shrunk when rolled, as in the real process. Refold rolls every part back onto its own surface.
+A profile with bends unfolds to a single strip: its straight parts plus the bend allowance of every bend, with bend lines in the unfold sketch. The strip length is the rolled angle at the neutral radius of the selected face (`UnrollReference` = *Selected face*) or of the centroid of the profile; parts at other radii are stretched or shrunk when rolled, as in the real process. Selecting a seam face (a face at the gap) unrolls the strip from that seam, using the centroid radius. Refold rolls every part back onto its own surface.
 
 ### Unfold and Refold features in a Body
 When the unfolded face belongs to the tip of a PartDesign Body, Unfold keeps making its separate flat object and also adds an *Unfold feature* to the Body. The flat can then be edited with PartDesign or SheetMetal tools (holes, pockets, extruded cutouts, walls...), and `SheetMetal_Refold` folds it back:

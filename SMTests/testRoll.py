@@ -176,12 +176,14 @@ class TestRoll(unittest.TestCase):
                 height=60.0, gap=roll.Gap.Value, kfactor=0.42)
             area = 0.5 * math.radians(angle) * (r_out ** 2 - r_in ** 2)
             self.assertAlmostEqual(unfold.Shape.Volume, area * 1.5, places=2)
-            # Flat faces of a rolled sheet are refused with a clear error.
-            planar = next(f"Face{i + 1}" for i, f in enumerate(roll.Shape.Faces)
-                          if isinstance(f.Surface, Part.Plane))
-            unfold.baseObject = (roll, [planar])
-            doc.recompute()
-            self.assertIn("Invalid", unfold.State)
+            # Any face of the rolled sheet (seam or end faces) gives the
+            # same blank.
+            for i, f in enumerate(roll.Shape.Faces):
+                if isinstance(f.Surface, Part.Plane):
+                    unfold.baseObject = (roll, [f"Face{i + 1}"])
+                    doc.recompute()
+                    self.assertNotIn("Invalid", unfold.State)
+                    self.assertAlmostEqual(unfold.Shape.Volume, area * 1.5, places=2)
         finally:
             FreeCAD.closeDocument(doc.Name)
 
@@ -362,6 +364,35 @@ class TestRollBends(unittest.TestCase):
         self.doc.recompute()
         self.assertAlmostEqual(SheetMetalRoll.rollStrip(roll, shape, faces[0], k).length,
                                strip.length, places=9)
+
+    def test_unfold_from_the_seam_faces(self):
+        k = constantK(0.4)
+        for lines in ([((50, 0), (50, 60)), ((50, 60), (60, 60)), ((60, 60), (60, 70))],
+                      [((50, 0), (50, 60))]):
+            roll = self.makeRoll(lines, gap=10.0)
+            shape = roll.Shape
+            seams = [f"Face{i + 1}" for i, f in enumerate(shape.Faces)
+                     if f.Surface.TypeId == "Part::GeomPlane"
+                     and abs(f.Surface.Axis.dot(Vector(0, 1, 0))) < 1e-6]
+            sides = set()
+            for name in seams:
+                strip = SheetMetalRoll.rollStrip(roll, shape, name, k)
+                if strip is None or strip.place == "middle":
+                    continue
+                sides.add(strip.place)
+                solid, flat, _t, bends = SheetMetalRoll.unrollPart(roll, shape, name, k)
+                # The strip starts at the seam face and goes away from it.
+                self.assertAlmostEqual(solid.distToShape(shape.getElement(name))[0], 0.0,
+                                       places=6)
+                self.assertLess(solid.common(shape).Volume, 0.02 * solid.Volume)
+                back = SheetMetalRoll.refoldPart(roll, solid, shape, name, k)
+                self.assertAlmostEqual(shape.cut(back).Volume, 0.0, places=4)
+                self.assertAlmostEqual(back.cut(shape).Volume, 0.0, places=4)
+                # The sketch has the top of the roll up: the bends of the
+                # rim are near the top of the strip.
+                for line, _angle in bends:
+                    self.assertGreater(line.BoundBox.YMin, strip.width / 2.0)
+            self.assertEqual(sides, {"start", "end"})
 
     def test_hole_across_a_bend_of_a_strip(self):
         roll = self.makeRoll([((50, 0), (50, 60)), ((50, 60), (60, 60)), ((60, 60), (60, 70))])
