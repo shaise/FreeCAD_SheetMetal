@@ -246,7 +246,11 @@ class TestBendRefold(unittest.TestCase):
             flatHole.Placement = FreeCAD.Placement(Vector(20.0, 30.0, -10.0),
                                                    FreeCAD.Rotation())
             doc.recompute()
-            self.assertEqual(SheetMetalRoll.unfoldBase(unfold)[0], hole)
+            # While the tip is flat, the Unfold shows the folded part with
+            # the changes made on the flat.
+            base = SheetMetalRoll.unfoldBase(unfold)[0]
+            self.assertEqual(base.BaseFeature, hole)
+            self.assertAlmostEqual(unfold.Shape.Volume, flatHole.Shape.Volume, delta=1e-4)
             refold = body.newObject("PartDesign::FeaturePython", "Refold")
             SheetMetalRoll.SMRefoldFeature(refold, feature)
             doc.recompute()

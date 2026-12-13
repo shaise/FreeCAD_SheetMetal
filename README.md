@@ -111,7 +111,7 @@ When the unfolded face belongs to the tip of a PartDesign Body, Unfold keeps mak
 Refold also works outside a Body, on a separate Unfold object or a feature made on it.
 
 ### Unfold follows the Body
-With `FollowBody` (on by default) an Unfold object follows the features added to the Body after the selected one. With *Manual update* checked it keeps its flat until `SheetMetal_UnfoldUpdate` is used, which updates all the Unfold objects of the document.
+With `FollowBody` (on by default) an Unfold object follows the features added to the Body after the selected one. While the Body ends on a flat that is being worked on after an Unfold feature, the Unfold object shows that flat with its changes (holes, cuts...). With *Manual update* checked it keeps its flat until `SheetMetal_UnfoldUpdate` is used, which updates all the Unfold objects of the document.
 
 # Installation
 SheetMetal WB can be installed via the [Addon Manager](https://github.com/FreeCAD/FreeCAD-addons) (from Tools menu)

@@ -738,7 +738,9 @@ def unfoldBase(unfold):
     The Unfold links the face of the feature that was selected.  With
     FollowBody set, features added to the Body after it are followed:
     the face is looked for again in the last feature of the Body that
-    holds the folded part.
+    holds the folded part.  While the tip of the Body is a flat that was
+    worked on after an Unfold feature, the flat is refolded the way a
+    Refold feature would do it, so the changes made on the flat show too.
     """
     baseObj, baseFace = SheetMetalTools.smGetSubElementName(unfold.baseObject[1][0])
     if baseObj is None:
@@ -749,15 +751,61 @@ def unfoldBase(unfold):
     if body is None or body.TypeId != "PartDesign::Body":
         return baseObj, baseFace
     latest = latestFoldedFeature(body)
-    if latest is None or latest is baseObj or not _isAncestor(baseObj, latest):
+    if latest is None or not _isAncestor(baseObj, latest):
         return baseObj, baseFace
-    name = matchFace(baseObj.Shape.getElement(baseFace), latest.Shape)
-    if name is None:
+    name = baseFace
+    if latest is not baseObj:
+        name = matchFace(baseObj.Shape.getElement(baseFace), latest.Shape)
+        if name is None:
+            FreeCAD.Console.PrintWarning(
+                f"{unfold.Label}: the unfolded face of {baseObj.Label} is no longer in "
+                f"{latest.Label}, unfolding {baseObj.Label}\n")
+            return baseObj, baseFace
+    tip = body.Tip
+    unfoldFeature = openUnfoldFeature(tip)
+    if (unfoldFeature is None or tip is unfoldFeature
+            or unfoldFeature.BaseFeature is not latest):
+        return latest, name
+    try:
+        refolded = _RefoldedFlat(unfoldFeature, tip)
+    except Exception as e:  # noqa: BLE001 (any modelling failure)
         FreeCAD.Console.PrintWarning(
-            f"{unfold.Label}: the unfolded face of {baseObj.Label} is no longer in "
-            f"{latest.Label}, unfolding {baseObj.Label}\n")
-        return baseObj, baseFace
-    return latest, name
+            f"{unfold.Label}: the flat {tip.Label} could not be refolded ({e}), "
+            f"unfolding {latest.Label}\n")
+        return latest, name
+    refoldedName = matchFace(latest.Shape.getElement(name), refolded.Shape)
+    if refoldedName is None:
+        return latest, name
+    return refolded, refoldedName
+
+
+class _RefoldedFlat:
+    """Stand-in for a document object: the folded part a Refold feature
+    at the tip of a Body would make of the flat there."""
+
+    TypeId = "Part::Feature"
+
+    def __init__(self, unfoldFeature, tip):
+        self.Name = tip.Name + "_Refolded"
+        self.Label = tip.Label
+        self.Document = tip.Document
+        # History of the folded part, for isRolledSheet() and the roll.
+        self.BaseFeature = unfoldFeature.BaseFeature
+        self.Shape = refoldBodyFlat(unfoldFeature, _bodyShape(tip))
+        self.Placement = self.Shape.Placement
+
+
+def refoldBodyFlat(unfoldFeature, flat):
+    """Fold ``flat`` back the way ``unfoldFeature`` unfolded its base."""
+    bent = _bodyShape(unfoldFeature.BaseFeature)
+    faceName = unfoldFeature.FaceName
+    if isRollPart(unfoldFeature.BaseFeature, bent, faceName):
+        return refoldPart(unfoldFeature.BaseFeature, flat, bent, faceName,
+                          _kfactorFunction(unfoldFeature))
+    import SheetMetalRefold
+
+    bac = SheetMetalRefold.bendAllowance(unfoldFeature, bent, faceName)
+    return SheetMetalRefold.refold(flat, bent, faceName, bac)
 
 
 def unrollSetup(shape, faceName, kfactorFunc):
@@ -1655,15 +1703,7 @@ class SMRefoldFeature:
         uf = fp.UnfoldFeature
         if fp.BaseFeature is None or uf is None or uf.BaseFeature is None:
             raise RollException("The refold feature needs an unfold feature before it")
-        flat, bent = _bodyShape(fp.BaseFeature), _bodyShape(uf.BaseFeature)
-        if isRollPart(uf.BaseFeature, bent, uf.FaceName):
-            fp.Shape = refoldPart(uf.BaseFeature, flat, bent, uf.FaceName,
-                                  _kfactorFunction(uf))
-        else:
-            import SheetMetalRefold
-
-            bac = SheetMetalRefold.bendAllowance(uf, bent, uf.FaceName)
-            fp.Shape = SheetMetalRefold.refold(flat, bent, uf.FaceName, bac)
+        fp.Shape = refoldBodyFlat(uf, _bodyShape(fp.BaseFeature))
 
 
 ###################################################################################################

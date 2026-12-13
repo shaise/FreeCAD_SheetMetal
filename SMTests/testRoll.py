@@ -564,6 +564,8 @@ class TestRefold(unittest.TestCase):
             doc.recompute()
             self.assertAlmostEqual(feature.Shape.Volume - hole.Shape.Volume,
                                    25.0 * math.pi * 2.0, delta=1e-3)
+            # The Unfold shows the hole made on the flat.
+            self.assertAlmostEqual(unfold.Shape.Volume, hole.Shape.Volume, delta=1e-3)
             refold = body.newObject("PartDesign::FeaturePython", "Refold")
             SheetMetalRoll.SMRefoldFeature(refold, feature)
             doc.recompute()
