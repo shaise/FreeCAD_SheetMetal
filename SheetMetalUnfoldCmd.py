@@ -614,9 +614,8 @@ class SMUnfold:
         FreeCAD.Console.PrintMessage("Using roll unfolding system\n")
         shape = baseObject.Shape.transformed(baseObject.Placement.toMatrix().inverse())
         kfactorFunc = self.rollKFactorFunction(obj)
-        solid, flatFace, _thickness = SheetMetalRoll.unrollShape(
-            shape, baseFace, kfactorFunc)
-        bends = []
+        solid, flatFace, _thickness, bends = SheetMetalRoll.unrollPart(
+            baseObject, shape, baseFace, kfactorFunc)
         sketches = []
         if not obj.GenerateSketch:
             return solid, sketches

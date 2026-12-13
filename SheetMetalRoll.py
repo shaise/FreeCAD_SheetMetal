@@ -819,15 +819,16 @@ def _cylinderArcPcurve(edge, mapping):
     if curve.TypeId != "Part::GeomCircle" or abs(abs(curve.Axis.z) - 1.0) > 1e-9:
         return None
     c, rho, rn = curve.Center, curve.Radius, mapping.neutralRadius0
+    ru, rv = rho / rn, rho * abs(getattr(mapping, "vScale", 1.0))
     cu, cv = mapping.inverse(c.x, c.y)
     centre = Base.Vector2d(cu, cv)
-    if rho / rn <= rho:
+    if ru <= rv:
         # Major axis along v, turning counterclockwise.
-        ellipse = Part.Geom2d.Ellipse2d(Base.Vector2d(cu, cv + rho),
-                                        Base.Vector2d(cu - rho / rn, cv), centre)
+        ellipse = Part.Geom2d.Ellipse2d(Base.Vector2d(cu, cv + rv),
+                                        Base.Vector2d(cu - ru, cv), centre)
     else:
-        ellipse = Part.Geom2d.Ellipse2d(Base.Vector2d(cu + rho / rn, cv),
-                                        Base.Vector2d(cu, cv + rho), centre)
+        ellipse = Part.Geom2d.Ellipse2d(Base.Vector2d(cu + ru, cv),
+                                        Base.Vector2d(cu, cv + rv), centre)
     first, last = edge.ParameterRange
     if edge.isClosed():
         return ellipse
@@ -983,6 +984,315 @@ def flatPatternEdges(face, tolerance=0.01):
 
 
 ###################################################################################################
+# Development of rolled sheets with bends (strip)
+###################################################################################################
+
+unroll_references = ["Selected face", "Neutral centroid"]
+
+
+class _BandMapping:
+    """Maps the flat strip of one band of a rolled profile onto the band.
+
+    The band is a straight part (cylinder, cone or flat ring) or a bend
+    (torus) of the profile, revolved around the roll axis.  Flat x goes
+    around the axis (the whole strip length covers the rolled angle) and
+    flat y along the profile.
+    """
+
+    isCone = False
+
+    def __init__(self, strip, band):
+        self.strip = strip
+        self.band = band
+        # Scale of v per flat unit, used for exact pcurves of circles.
+        self.vScale = 1.0 if band["kind"] == "L" else 1.0 / band["rho"]
+
+    @property
+    def neutralRadius0(self):
+        # Flat length per unit of u, used for exact pcurves of circles.
+        return self.strip.refRadius
+
+    def inverse(self, x, y):
+        s, b = self.strip, self.band
+        u = s.phiMid + s.uSign * x / s.refRadius
+        if b["kind"] == "L":
+            return (u, y - b["y0"])
+        return (u, b["a0"] + (y - b["y0"]) / b["rho"])
+
+    def curve(self, h):
+        b = self.band
+        if b["kind"] == "L":
+            n = Vector(b["n"][0], 0.0, b["n"][1])
+            return Part.Line(b["p0"] + n * h, b["p1"] + n * h)
+        return Part.Circle(b["c"], b["axis"], b["rho"] + h)
+
+    def offsetSurface(self, h):
+        return Part.SurfaceOfRevolution(self.curve(h), Vector(), Vector(0, 0, 1))
+
+    def point(self, x, y):
+        u, v = self.inverse(x, y)
+        return self.offsetSurface(0.0).value(u, v)
+
+
+class RollStrip:
+    """Flat strip of a rolled sheet whose profile has several parts.
+
+    The strip is as wide as the developed profile: its straight parts
+    and, for every bend, the bend allowance.  Its length is the rolled
+    angle at the neutral radius of the reference band (the selected
+    face) or of the centroid of the profile.  Parts at other radii are
+    stretched or shrunk when they are rolled, as in the real process.
+    """
+
+    def __init__(self, geo, kfactorFunc, reference="Selected face", face=None):
+        t = geo.thickness
+        self.geo, self.thickness = geo, t
+        self.bands = []
+        y = 0.0
+        for i in range(len(geo.dirs)):
+            if i > 0:
+                bend = geo.bends[i - 1]
+                if bend is not None:
+                    y = self._addBend(bend, y, kfactorFunc)
+            d, n = geo.dirs[i], geo.normals[i]
+            t0, t1 = geo.trims[i]
+            p = geo.points[i]
+            length = _len2(_vec2(p, geo.points[i + 1])) - t0 - t1
+            if length <= eps:
+                continue
+            a = _add2(_add2(p, n, geo.innerOffset), d, t0)
+            b = _add2(a, d, length)
+            k = kfactorFunc(max(min(a[0], b[0]), eps), t)
+            p0 = _add2(a, n, k * t)
+            p1 = _add2(b, n, k * t)
+            self.bands.append({"kind": "L", "y0": y, "y1": y + length, "k": k, "n": n, "d": d,
+                               "p0": Vector(p0[0], 0.0, p0[1]),
+                               "p1": Vector(p1[0], 0.0, p1[1])})
+            y += length
+        self.width = y
+        self.phiMid = math.radians(geo.sweep) / 2.0
+        # Orientation of the angle parameter of the revolved surfaces.
+        probe = Part.SurfaceOfRevolution(Part.Line(Vector(1, 0, 0), Vector(1, 0, 1)),
+                                         Vector(), Vector(0, 0, 1))
+        self.uSign = 1.0 if probe.value(0.5, 0.0).y > 0.0 else -1.0
+        index = self._bandOfFace(face) if face is not None else None
+        if (reference == "Selected face" and index is not None
+                and self.bands[index]["kind"] == "L"):
+            self.refBand = index
+        else:
+            self.refBand = None
+        self.refRadius = self._neutralRadius(self.refBand)
+        if self.refRadius <= eps:
+            raise RollException("The neutral radius of the roll must be greater than zero")
+        self.length = math.radians(geo.sweep) * self.refRadius
+        self._frame()
+
+    def _addBend(self, bend, y, kfactorFunc):
+        geo, t = self.geo, self.thickness
+        i = bend["index"]
+        k = kfactorFunc(geo.radius, t) if geo.radius > eps else kfactorFunc(eps, t)
+        rho = geo.radius + k * t
+        sgn = 1.0 if bend["concaveInside"] else -1.0
+        c2 = bend["centre"]
+        c = Vector(c2[0], 0.0, c2[1])
+        us = Vector(geo.normals[i - 1][0] * sgn, 0.0, geo.normals[i - 1][1] * sgn)
+        ue = Vector(geo.normals[i][0] * sgn, 0.0, geo.normals[i][1] * sgn)
+        width = bend["angle"] * rho
+        for axis in (Vector(0, 1, 0), Vector(0, -1, 0)):
+            circle = Part.Circle(c, axis, rho)
+            a0 = circle.parameter(c + us * rho)
+            a1 = circle.parameter(c + ue * rho)
+            if (a1 - a0) % (2.0 * math.pi) <= math.pi + 1e-9:
+                break
+        # Inner and outer surfaces of the bend, measured from its neutral
+        # surface away from the centre.
+        self.bands.append({"kind": "A", "y0": y, "y1": y + width, "k": k, "rho": rho,
+                           "c": c, "axis": axis, "a0": a0, "radius": geo.radius,
+                           "angle": bend["angle"], "concave": bend["concaveInside"]})
+        return y + width
+
+    def _neutralRadius(self, index):
+        """Neutral radius (distance to the axis) of a band at its middle,
+        or of the centroid of the strip."""
+        if index is not None:
+            b = self.bands[index]
+            return _BandMapping(self, b).curve(0.0).value(
+                (b["y1"] - b["y0"]) / 2.0 if b["kind"] == "L"
+                else b["a0"] + (b["y1"] - b["y0"]) / 2.0 / b["rho"]).x
+        total = moment = 0.0
+        for b in self.bands:
+            curve = _BandMapping(self, b).curve(0.0)
+            steps = 16
+            for s in range(steps):
+                y = (b["y1"] - b["y0"]) * (s + 0.5) / steps
+                v = y if b["kind"] == "L" else b["a0"] + y / b["rho"]
+                w = (b["y1"] - b["y0"]) / steps
+                total += w
+                moment += w * curve.value(v).x
+        return moment / total
+
+    def _bandOfFace(self, face):
+        """Index of the band a face of the rolled shape lies on."""
+        local = face.transformed(self.geo.localToShape().inverse())
+        umin, umax, vmin, vmax = local.ParameterRange
+        p = local.valueAt((umin + umax) / 2.0, (vmin + vmax) / 2.0)
+        r, z = math.hypot(p.x, p.y), p.z
+        q = Vector(r, 0.0, z)
+        if local.Surface.TypeId == "Part::GeomPlane":
+            return None
+        best, bestDist = None, 1e9
+        for i, b in enumerate(self.bands):
+            curve = _BandMapping(self, b).curve(0.0)
+            v = curve.parameter(q)
+            if b["kind"] == "L":
+                v = max(0.0, min(b["y1"] - b["y0"], v))
+            dist = curve.value(v).distanceToPoint(q)
+            if dist < bestDist:
+                best, bestDist = i, dist
+        return best
+
+    def mapping(self, band):
+        return _BandMapping(self, band)
+
+    def bandAt(self, y):
+        for b in self.bands:
+            if y <= b["y1"] + 1e-9:
+                return b
+        return self.bands[-1]
+
+    def _frame(self):
+        """Matrix from strip coordinates to roll coordinates.
+
+        The strip is tangent to the reference band (or to the band at
+        the middle of the strip) at the middle of the rolled angle; z is
+        the outward normal of that band.
+        """
+        if self.refBand is not None:
+            band = self.bands[self.refBand]
+        else:
+            straight = [b for b in self.bands if b["kind"] == "L"]
+            band = max(straight, key=lambda b: b["y1"] - b["y0"])
+        self.baseBand = band
+        y = (band["y0"] + band["y1"]) / 2.0
+        m = self.mapping(band)
+        h = 1e-4
+        p = m.point(0.0, y)
+        ex = (m.point(h, y) - m.point(-h, y)).normalize()
+        ey = (m.point(0.0, y + h) - m.point(0.0, y - h)).normalize()
+        ez = ex.cross(ey)
+        self.zNeutral = band["k"] * self.thickness
+        origin = p - ey * y
+        self.matrix = Matrix(ex.x, ey.x, ez.x, origin.x,
+                             ex.y, ey.y, ez.y, origin.y,
+                             ex.z, ey.z, ez.z, origin.z,
+                             0, 0, 0, 1)
+        # The material of the reference band lies from -k t to (1 - k) t
+        # along its outward normal; ez may point the other way.
+        n = band["n"] if band["kind"] == "L" else None
+        if n is not None:
+            phi = self.phiMid
+            outward = Vector(n[0] * math.cos(phi), n[0] * math.sin(phi), n[1])
+            self.zSign = 1.0 if ez.dot(outward) > 0.0 else -1.0
+        else:
+            self.zSign = 1.0
+
+    def toShape(self):
+        """Matrix from strip coordinates to shape coordinates."""
+        return self.geo.localToShape().multiply(self.matrix)
+
+    def flat(self):
+        """(flat solid in shape coordinates, flat face at the origin,
+        list of (bend line at the origin, bend angle))."""
+        t, k = self.thickness, self.baseBand["k"]
+        x0 = -self.length / 2.0
+        face = Part.makeFace(Part.makePolygon([
+            Vector(x0, 0, 0), Vector(-x0, 0, 0), Vector(-x0, self.width, 0),
+            Vector(x0, self.width, 0), Vector(x0, 0, 0)]))
+        if self.zSign > 0:
+            solid = face.translated(Vector(0, 0, -k * t)).extrude(Vector(0, 0, t))
+        else:
+            solid = face.translated(Vector(0, 0, k * t)).extrude(Vector(0, 0, -t))
+        solid.transformShape(self.toShape(), True)
+        origin = face.translated(Vector(-x0, 0, 0))
+        bends = []
+        for b in self.bands:
+            if b["kind"] != "A":
+                continue
+            mid = (b["y0"] + b["y1"]) / 2.0
+            sign = 1.0 if b["concave"] else -1.0
+            bends.append((Part.makeLine(Vector(0, mid, 0), Vector(self.length, mid, 0)),
+                          (180.0 - math.degrees(b["angle"])) * sign))
+        return solid, origin, bends
+
+    def refold(self, flatShape):
+        """Roll the (edited) strip ``flatShape`` back, band by band."""
+        t = self.thickness
+        local = flatShape.transformed(self.toShape().inverse())
+        if not local.Solids:
+            raise RollException("The flat shape does not lie on the unfolded strip")
+        big = 4.0 * (self.length + self.width) + 100.0
+        zlo, zhi = -2.0 * t, 2.0 * t
+        pieces = []
+        last = len(self.bands) - 1
+        for i, band in enumerate(self.bands):
+            y0 = band["y0"] if i > 0 else -big
+            y1 = band["y1"] if i < last else big
+            if band["kind"] == "A" and (i == 0 or i == last):
+                y0, y1 = band["y0"], band["y1"]
+            region = Part.makeBox(2.0 * big, y1 - y0, zhi - zlo, Vector(-big, y0, zlo))
+            part = local.common(region)
+            if not part.Solids:
+                continue
+            wires = part.slice(Vector(0, 0, 1), 0.0)
+            if not wires:
+                continue
+            mapping = self.mapping(band)
+            k = band["k"]
+            for f in Part.makeFace(wires, "Part::FaceMakerBullseye").Faces:
+                pieces.append(wrapFlatFace(f, mapping, -k * t, (1.0 - k) * t))
+        if not pieces:
+            raise RollException("The flat shape does not lie on the unfolded strip")
+        result = pieces[0] if len(pieces) == 1 else pieces[0].fuse(pieces[1:], 1e-6)
+        result = result.removeSplitter()
+        result.transformShape(self.geo.localToShape(), True)
+        return result.Solids[0] if len(result.Solids) == 1 else result
+
+
+def rollStrip(obj, shape, faceName, kfactorFunc):
+    """RollStrip of a rolled sheet with bends, or None when the part is
+    a single cylinder or cone (or is not a Roll)."""
+    if obj is None or not isRolledSheet(obj):
+        return None
+    roll = findObjectOfClass(obj, "SMRoll")
+    if roll is None:
+        return None
+    geo = roll.Proxy.getRollGeometry(roll)
+    if not any(b is not None for b in geo.bends):
+        return None
+    reference = getattr(roll, "UnrollReference", "Selected face")
+    face = shape.getElement(faceName) if faceName else None
+    return RollStrip(geo, kfactorFunc, reference, face)
+
+
+def unrollPart(obj, shape, faceName, kfactorFunc):
+    """Flat of a rolled sheet: (solid, flat face at the origin,
+    thickness, list of (bend line, angle))."""
+    strip = rollStrip(obj, shape, faceName, kfactorFunc)
+    if strip is not None:
+        solid, face, bends = strip.flat()
+        return solid, face, strip.thickness, bends
+    solid, face, thickness = unrollShape(shape, faceName, kfactorFunc)
+    return solid, face, thickness, []
+
+
+def refoldPart(obj, flatShape, shape, faceName, kfactorFunc):
+    strip = rollStrip(obj, shape, faceName, kfactorFunc)
+    if strip is not None:
+        return strip.refold(flatShape)
+    return refoldShape(flatShape, shape, faceName, kfactorFunc)
+
+
+###################################################################################################
 # Object class
 ###################################################################################################
 
@@ -1033,6 +1343,11 @@ class SMRoll:
         SheetMetalTools.smAddBoolProperty(obj, "Reversed",
             translate("SMRoll", "Roll the sketch profile the other way around the axis",
                       "Property"), False)
+        SheetMetalTools.smAddEnumProperty(obj, "UnrollReference",
+            translate("SMRoll", "Radius that gives the length of the flat strip of a profile "
+                      "with bends: the neutral radius of the face selected for Unfold, "
+                      "or of the centroid of the profile", "Property"),
+            unroll_references, defval="Selected face")
 
     def getElementMapVersion(self, _fp, ver, _prop, restored):
         if not restored:
@@ -1127,7 +1442,7 @@ class SMRefold:
         rollShape = baseObj.Shape.transformed(baseObj.Placement.toMatrix().inverse())
         if isRollPart(baseObj, rollShape, baseFace):
             kfactorFunc = unfold.Proxy.rollKFactorFunction(unfold)
-            fp.Shape = refoldShape(fp.Flat.Shape, rollShape, baseFace, kfactorFunc)
+            fp.Shape = refoldPart(baseObj, fp.Flat.Shape, rollShape, baseFace, kfactorFunc)
         else:
             import SheetMetalRefold
 
@@ -1244,7 +1559,8 @@ class SMUnfoldFeature:
             raise RollException("The unfold feature needs a base feature")
         shape = _bodyShape(fp.BaseFeature)
         if isRollPart(fp.BaseFeature, shape, fp.FaceName):
-            solid, _flat, _t = unrollShape(shape, fp.FaceName, _kfactorFunction(fp))
+            solid, _flat, _t, _bends = unrollPart(fp.BaseFeature, shape, fp.FaceName,
+                                                  _kfactorFunction(fp))
         else:
             import SheetMetalRefold
 
@@ -1286,7 +1602,8 @@ class SMRefoldFeature:
             raise RollException("The refold feature needs an unfold feature before it")
         flat, bent = _bodyShape(fp.BaseFeature), _bodyShape(uf.BaseFeature)
         if isRollPart(uf.BaseFeature, bent, uf.FaceName):
-            fp.Shape = refoldShape(flat, bent, uf.FaceName, _kfactorFunction(uf))
+            fp.Shape = refoldPart(uf.BaseFeature, flat, bent, uf.FaceName,
+                                  _kfactorFunction(uf))
         else:
             import SheetMetalRefold
 

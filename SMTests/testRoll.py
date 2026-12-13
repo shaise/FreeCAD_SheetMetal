@@ -322,17 +322,64 @@ class TestRollBends(unittest.TestCase):
         with self.assertRaises(SheetMetalRoll.RollException):
             SheetMetalRoll.smCreateRollFromSketch(sketch, thickness=2.0, radius=5.0)
 
-    def test_bent_roll_unfolds_each_part(self):
+    def test_bent_roll_unfolds_to_a_strip(self):
         roll = self.makeRoll([((50, 0), (50, 60)), ((50, 60), (60, 60)), ((60, 60), (60, 70))])
-        faces = rollFaces(roll.Shape)
+        k = constantK(0.4)
+        shape = roll.Shape
+        geo = roll.Proxy.getRollGeometry(roll)
+        sweep = math.radians(geo.sweep)
+        # Straight parts (bend radius 1, thickness 2) and two 90 degree
+        # bends with their allowance.
+        allowance = math.pi / 2.0 * (1.0 + 0.4 * 2.0)
+        faces = rollFaces(shape)
         self.assertEqual(len(faces), 4)
         for name in faces:
-            solid, _flat, _t = SheetMetalRoll.unrollShape(roll.Shape, name, constantK(0.4))
+            strip = SheetMetalRoll.rollStrip(roll, shape, name, k)
+            self.assertIsNotNone(strip)
+            straight = sum(b["y1"] - b["y0"] for b in strip.bands if b["kind"] == "L")
+            self.assertAlmostEqual(strip.width, straight + 2.0 * allowance, places=9)
+            # The length is exact for the band of the selected face.
+            band = strip.bands[strip.refBand]
+            radius = (band["p0"].x + band["p1"].x) / 2.0
+            self.assertAlmostEqual(strip.length, sweep * radius, places=6)
+            solid, flat, t, bends = SheetMetalRoll.unrollPart(roll, shape, name, k)
             self.assertTrue(solid.isValid())
-        for i, face in enumerate(roll.Shape.Faces):
-            if not SheetMetalRoll.isRollFace(face):
-                with self.assertRaises(SheetMetalRoll.RollException):
-                    SheetMetalRoll.unrollShape(roll.Shape, f"Face{i + 1}", constantK(0.4))
+            self.assertAlmostEqual(solid.Volume, strip.length * strip.width * 2.0, places=4)
+            self.assertEqual(len(bends), 2)
+            self.assertAlmostEqual(abs(bends[0][1]), 90.0, places=6)
+            self.assertAlmostEqual(flat.BoundBox.XLength, strip.length, places=6)
+            # Refold gives the roll back.
+            back = SheetMetalRoll.refoldPart(roll, solid, shape, name, k)
+            self.assertTrue(back.isValid())
+            self.assertAlmostEqual(shape.cut(back).Volume, 0.0, places=4)
+            self.assertAlmostEqual(back.cut(shape).Volume, 0.0, places=4)
+        # Other faces (seam ends, bends) unfold with the centroid radius.
+        plane = next(f"Face{i + 1}" for i, f in enumerate(shape.Faces)
+                     if f.Surface.TypeId == "Part::GeomPlane")
+        strip = SheetMetalRoll.rollStrip(roll, shape, plane, k)
+        self.assertIsNone(strip.refBand)
+        roll.UnrollReference = "Neutral centroid"
+        self.doc.recompute()
+        self.assertAlmostEqual(SheetMetalRoll.rollStrip(roll, shape, faces[0], k).length,
+                               strip.length, places=9)
+
+    def test_hole_across_a_bend_of_a_strip(self):
+        roll = self.makeRoll([((50, 0), (50, 60)), ((50, 60), (60, 60)), ((60, 60), (60, 70))])
+        k = constantK(0.5)
+        shape = roll.Shape
+        name = rollFaces(shape)[0]
+        strip = SheetMetalRoll.rollStrip(roll, shape, name, k)
+        solid, _flat, _t, _bends = SheetMetalRoll.unrollPart(roll, shape, name, k)
+        bend = next(b for b in strip.bands if b["kind"] == "A")
+        centre = strip.toShape().multVec(Vector(0.0, bend["y0"], 0.0))
+        normal = strip.toShape().submatrix(3).multVec(Vector(0, 0, 1)).normalize()
+        hole = Part.makeCylinder(3.0, 40.0, centre - normal * 20.0, normal)
+        edited = solid.cut(hole)
+        self.assertAlmostEqual(solid.Volume - edited.Volume, math.pi * 9.0 * 2.0, places=4)
+        back = SheetMetalRoll.refoldPart(roll, edited, shape, name, k)
+        self.assertTrue(back.isValid())
+        self.assertEqual(len(back.Solids), 1)
+        self.assertGreater(shape.Volume - back.Volume, 1.0)
 
     def test_gap_or_angle_defines_the_roll(self):
         roll = self.makeRoll([((50, 0), (50, 60))], thickness=2.0, gap=3.0)
