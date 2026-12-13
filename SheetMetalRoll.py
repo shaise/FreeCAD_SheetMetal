@@ -647,6 +647,99 @@ def findObjectOfClass(obj, className):
     return None
 
 
+def _proxyName(obj):
+    return type(getattr(obj, "Proxy", None)).__name__
+
+
+def latestFoldedFeature(body):
+    """Last feature of ``body`` that holds the folded part.
+
+    Features between an Unfold feature and its Refold hold the flat, so
+    while the tip is one of them, the folded part is the feature before
+    the Unfold feature.
+    """
+    feature = body.Tip
+    while feature is not None:
+        node, flatFrom = feature, None
+        while node is not None:
+            name = _proxyName(node)
+            if name == "SMRefoldFeature":
+                break
+            if name == "SMUnfoldFeature":
+                flatFrom = node
+                break
+            node = getattr(node, "BaseFeature", None)
+        if flatFrom is None:
+            return feature
+        feature = flatFrom.BaseFeature
+    return None
+
+
+def _isAncestor(ancestor, feature):
+    while feature is not None:
+        if feature is ancestor:
+            return True
+        feature = getattr(feature, "BaseFeature", None)
+    return False
+
+
+def matchFace(face, shape):
+    """Name of the face of ``shape`` that continues ``face`` (same plane,
+    or same cylinder or cone, sharing the most area with it)."""
+    planar = face.Surface.TypeId == "Part::GeomPlane"
+    if not planar and not isRollFace(face):
+        return None
+    if planar:
+        normal = face.normalAt(0, 0)
+        point = face.Vertexes[0].Point
+    best, bestArea = None, 1e-9
+    for i, other in enumerate(shape.Faces):
+        if planar:
+            if other.Surface.TypeId != "Part::GeomPlane":
+                continue
+            if other.normalAt(0, 0).dot(normal) < 1.0 - 1e-7:
+                continue
+            if abs((other.Vertexes[0].Point - point).dot(normal)) > 1e-6:
+                continue
+        elif not isRollFace(other) or not _isSameRollSurface(face.Surface, other.Surface):
+            continue
+        try:
+            area = face.common(other).Area
+        except Part.OCCError:
+            continue
+        if area > bestArea:
+            best, bestArea = f"Face{i + 1}", area
+    return best
+
+
+def unfoldBase(unfold):
+    """Object and face an Unfold works on.
+
+    The Unfold links the face of the feature that was selected.  With
+    FollowBody set, features added to the Body after it are followed:
+    the face is looked for again in the last feature of the Body that
+    holds the folded part.
+    """
+    baseObj, baseFace = SheetMetalTools.smGetSubElementName(unfold.baseObject[1][0])
+    if baseObj is None:
+        return unfold.baseObject[0], baseFace
+    if not getattr(unfold, "FollowBody", False):
+        return baseObj, baseFace
+    body = SheetMetalTools.smGetParentBody(baseObj)
+    if body is None or body.TypeId != "PartDesign::Body":
+        return baseObj, baseFace
+    latest = latestFoldedFeature(body)
+    if latest is None or latest is baseObj or not _isAncestor(baseObj, latest):
+        return baseObj, baseFace
+    name = matchFace(baseObj.Shape.getElement(baseFace), latest.Shape)
+    if name is None:
+        FreeCAD.Console.PrintWarning(
+            f"{unfold.Label}: the unfolded face of {baseObj.Label} is no longer in "
+            f"{latest.Label}, unfolding {baseObj.Label}\n")
+        return baseObj, baseFace
+    return latest, name
+
+
 def unrollSetup(shape, faceName, kfactorFunc):
     """Thickness, K-factor and flat mapping of a rolled sheet face."""
     face = shape.getElement(faceName)
@@ -980,9 +1073,7 @@ class SMRefold:
         unfold = fp.Unfold
         if unfold is None or fp.Flat is None:
             raise RollException("Refold needs a flat sheet and its Unfold")
-        baseObj, baseFace = SheetMetalTools.smGetSubElementName(unfold.baseObject[1][0])
-        if baseObj is None:
-            baseObj = unfold.baseObject[0]
+        baseObj, baseFace = unfoldBase(unfold)
         rollShape = baseObj.Shape.transformed(baseObj.Placement.toMatrix().inverse())
         if isRollPart(baseObj, rollShape, baseFace):
             kfactorFunc = unfold.Proxy.rollKFactorFunction(unfold)

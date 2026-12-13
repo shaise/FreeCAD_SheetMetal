@@ -240,6 +240,13 @@ class SMUnfold:
             setattr(obj, name, factor * thickness)
 
     def addVerifyProperties(self, obj):
+        SheetMetalTools.smAddBoolProperty(obj,
+            "FollowBody",
+            translate("SheetMetal",
+                "Unfold the last folded state of the Body, so features added after "
+                "the selected one show in the flat"),
+            True,
+        )
         SheetMetalTools.smAddProperty(obj,
             "App::PropertyFloatConstraint",
             "KFactor",
@@ -651,9 +658,7 @@ class SMUnfold:
 
         """
         self.addVerifyProperties(fp)
-        baseObj, baseFace = SheetMetalTools.smGetSubElementName(fp.baseObject[1][0])
-        if baseObj is None:
-            baseObj = fp.baseObject[0]
+        baseObj, baseFace = SheetMetalRoll.unfoldBase(fp)
         if (SheetMetalRoll.isRollFace(baseObj.Shape.getElement(baseFace))
                 or SheetMetalRoll.findObjectOfClass(baseObj, "SMRoll") is not None):
             # Rolled sheets have no flat root face: unroll the selected

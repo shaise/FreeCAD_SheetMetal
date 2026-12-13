@@ -195,11 +195,66 @@ class TestBendRefold(unittest.TestCase):
             self.assertTrue(refold.Shape.isValid())
             self.assertAlmostEqual(wall.Shape.Volume - refold.Shape.Volume, removed,
                                    delta=1e-4)
+            # The Unfold follows the Body: it now unfolds the refolded
+            # part, hole across the bend included.
+            self.assertNotIn("Invalid", unfold.State)
+            self.assertAlmostEqual(unfold.Shape.Volume, hole.Shape.Volume, delta=0.5)
             # The standalone Refold of the Unfold object gives the bent part.
             standalone = doc.addObject("Part::FeaturePython", "RefoldPart")
             SheetMetalRoll.SMRefold(standalone, unfold, unfold)
             doc.recompute()
             self.assertNotIn("Invalid", standalone.State)
-            self.assertAlmostEqual(standalone.Shape.Volume, wall.Shape.Volume, delta=1e-4)
+            self.assertAlmostEqual(standalone.Shape.Volume, refold.Shape.Volume, delta=0.5)
+        finally:
+            FreeCAD.closeDocument(doc.Name)
+
+    def test_unfold_follows_the_body(self):
+        import SheetMetalRoll
+        import SheetMetalUnfoldCmd
+
+        doc = FreeCAD.newDocument("FollowBodyTest")
+        try:
+            body = doc.addObject("PartDesign::Body", "Body")
+            wall = tray(doc, body)
+            name = bottomFace(wall.Shape)
+            unfold = doc.addObject("Part::FeaturePython", "Unfold")
+            SheetMetalUnfoldCmd.SMUnfold(unfold, wall, [name])
+            unfold.GenerateSketch = False
+            unfold.MaterialSheet = "_manual"
+            unfold.KFactor = 0.5
+            doc.recompute()
+            self.assertTrue(unfold.FollowBody)
+            self.assertAlmostEqual(unfold.Shape.Volume, wall.Shape.Volume, places=4)
+            # A hole in the folded part, after the wall.
+            hole = body.newObject("PartDesign::SubtractiveCylinder", "Hole")
+            hole.Radius = 5.0
+            hole.Height = 20.0
+            hole.Placement = FreeCAD.Placement(Vector(50.0, 30.0, -10.0), FreeCAD.Rotation())
+            doc.recompute()
+            self.assertNotIn("Invalid", unfold.State)
+            self.assertEqual(SheetMetalRoll.unfoldBase(unfold)[0], hole)
+            self.assertAlmostEqual(unfold.Shape.Volume, hole.Shape.Volume, places=4)
+            # Unfold feature, a hole on the flat, refold: while the tip is
+            # flat the Unfold stays on the folded part, then follows the
+            # refold.
+            faceName = SheetMetalRoll.unfoldBase(unfold)[1]
+            feature = body.newObject("PartDesign::FeaturePython", "UnfoldFeature")
+            SheetMetalRoll.SMUnfoldFeature(feature, faceName, unfold)
+            flatHole = body.newObject("PartDesign::SubtractiveCylinder", "FlatHole")
+            flatHole.Radius = 4.0
+            flatHole.Height = 20.0
+            flatHole.Placement = FreeCAD.Placement(Vector(20.0, 30.0, -10.0),
+                                                   FreeCAD.Rotation())
+            doc.recompute()
+            self.assertEqual(SheetMetalRoll.unfoldBase(unfold)[0], hole)
+            refold = body.newObject("PartDesign::FeaturePython", "Refold")
+            SheetMetalRoll.SMRefoldFeature(refold, feature)
+            doc.recompute()
+            self.assertEqual(SheetMetalRoll.unfoldBase(unfold)[0], refold)
+            self.assertAlmostEqual(unfold.Shape.Volume, flatHole.Shape.Volume, delta=1e-4)
+            # Without FollowBody the Unfold keeps the selected feature.
+            unfold.FollowBody = False
+            doc.recompute()
+            self.assertAlmostEqual(unfold.Shape.Volume, wall.Shape.Volume, places=4)
         finally:
             FreeCAD.closeDocument(doc.Name)

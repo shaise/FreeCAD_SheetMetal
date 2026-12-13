@@ -1192,21 +1192,40 @@ def unroll_cylinder(
                 Vector(x1, y1 * y_scale_factor), Vector(x2, y2 * y_scale_factor)
             )
             flattened_edges.append(line)
-        elif isinstance(edge_on_surface, Part.Geom2d.BSplineCurve2d):
-            poles_and_weights = edge_on_surface.getPolesAndWeights()
+        else:
+            # Any other curve (B-spline, ellipse, circle...) as a
+            # B-spline: the unrolling map is affine in (u, v), so mapping
+            # its poles maps the curve exactly.
+            if isinstance(edge_on_surface, Part.Geom2d.BSplineCurve2d):
+                spline2d = edge_on_surface
+            elif hasattr(edge_on_surface, "toBSpline"):
+                spline2d = edge_on_surface.toBSpline(e_param_min, e_param_max)
+            else:
+                errmsg = (
+                    f"Unhandled curve type when unfolding face: {type(edge_on_surface)}"
+                )
+                raise TypeError(errmsg)
+            poles_and_weights = spline2d.getPolesAndWeights()
             poles = [
-                (v - vmin, (u - umin) * y_scale_factor, 0)
+                Vector(v - vmin, (u - umin) * y_scale_factor, 0)
                 for u, v, _ in poles_and_weights
             ]
             weights = [w for _, _, w in poles_and_weights]
             spline = Part.BSplineCurve()
-            spline.buildFromPolesMultsKnots(poles=poles, weights=weights)
-            flattened_edges.append(spline.toShape())
-        else:
-            errmsg = (
-                f"Unhandled curve type when unfolding face: {type(edge_on_surface)}"
+            spline.buildFromPolesMultsKnots(
+                poles,
+                spline2d.getMultiplicities(),
+                spline2d.getKnots(),
+                spline2d.isPeriodic(),
+                spline2d.Degree,
+                weights,
             )
-            raise TypeError(errmsg)
+            if spline2d is edge_on_surface:
+                first, last = e_param_min, e_param_max
+            else:
+                # The conversion already holds only the edge's part.
+                first, last = spline2d.FirstParameter, spline2d.LastParameter
+            flattened_edges.append(spline.toShape(first, last))
     mirror_base_pos = Vector(overall_height / 2, bend_allowance / 2)
     # There are four possible orientations of the face corresponding to
     # four quadrants of the 2D plane. Whether flipping across the
