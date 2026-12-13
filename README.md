@@ -94,7 +94,7 @@ In engineering mode, such "non-visually-inspectable" values are not assigned wit
 # Rolled Sheet, Unfold and Refold features
 
 ### Rolled Sheet
-`SheetMetal_Roll` makes rolled sheets: cylinders, cones, and contour rolls revolved from a sketch.
+`SheetMetal_Roll` makes rolled sheets: cylinders, cones, and sheets rolled from a sketch profile.
 * Without a selection it makes a cylinder or a cone from its diameters (inside, mean or outside) and height.
 * With a sketch selected, the sketch lines are the profile and its first construction line (or its vertical axis) is the roll axis. Corners of the profile get bends with the inside radius set in the panel.
 * The roll is defined either by its seam gap or by its rolled angle; the other value is computed and shown read-only.

@@ -347,7 +347,7 @@ class RollGeometry:
 
 def smCreateRollFromSketch(sketch, thickness=1.0, angle=360.0, gap=0.0,
                            reference="Inside", kfactor=0.5, reversed_=False, radius=0.0):
-    """Roll the profile of a sketch around its axis (contour roll).
+    """Roll the profile of a sketch around its axis.
 
     The roll starts at the sketch plane and turns around the axis by the
     rolled angle, less the seam gap.  Corners get bends of inside radius
@@ -1403,7 +1403,7 @@ if SheetMetalTools.isGuiLoaded():
                     "SheetMetal",
                     "Create a rolled sheet.\n"
                     "With a sketch selected, its lines are rolled around its first\n"
-                    "construction line (or its vertical axis) like a contour roll.\n"
+                    "construction line (or its vertical axis).\n"
                     "Without a sketch, a cylinder or cone is created by size.\n"
                     "Corners of the sketch profile get bends like Make Wall.\n"
                     "Select the inside or outside face of a cylindrical or conical\n"
