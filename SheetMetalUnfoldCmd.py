@@ -658,9 +658,13 @@ class SMUnfold:
 
         """
         self.addVerifyProperties(fp)
+        if (fp.ManualRecompute and not SheetMetalTools.smForceRecompute
+                and not fp.Shape.isNull()):
+            # Keep the current flat until Unfold Update is used.
+            SheetMetalTools.smAddToRecompute(fp)
+            return
         baseObj, baseFace = SheetMetalRoll.unfoldBase(fp)
-        if (SheetMetalRoll.isRollFace(baseObj.Shape.getElement(baseFace))
-                or SheetMetalRoll.findObjectOfClass(baseObj, "SMRoll") is not None):
+        if SheetMetalRoll.isRollPart(baseObj, baseObj.Shape, baseFace):
             # Rolled sheets have no flat root face: unroll the selected
             # cylindrical or conical face instead.
             shape, sketches = self.rollUnfolder(fp, baseObj, baseFace)
@@ -1147,19 +1151,35 @@ if SheetMetalTools.isGuiLoaded():
                     "Accel": "UU",
                     "ToolTip": translate(
                         "SheetMetal",
-                        "Update all unfold objects.\n"
+                        "Update all unfold objects of the document, also those set to\n"
+                        "manual update, to the latest state of their parts.\n"
                         ),
                     }
 
+        @staticmethod
+        def unfoldObjects():
+            doc = FreeCAD.ActiveDocument
+            if doc is None:
+                return []
+            return [obj for obj in doc.Objects
+                    if type(getattr(obj, "Proxy", None)).__name__ == "SMUnfold"]
+
         def Activated(self):
+            doc = FreeCAD.ActiveDocument
+            doc.openTransaction("Unfold Update")
             SheetMetalTools.smForceRecompute = True
-            for obj in list(SheetMetalTools.smObjectsToRecompute):
-                obj.touch()
-            FreeCAD.ActiveDocument.recompute()
-            SheetMetalTools.smForceRecompute = False
+            try:
+                for obj in self.unfoldObjects():
+                    obj.touch()
+                doc.recompute()
+            finally:
+                SheetMetalTools.smForceRecompute = False
+                doc.commitTransaction()
+            for obj in self.unfoldObjects():
+                SheetMetalTools.smRemoveFromRecompute(obj)
 
         def IsActive(self):
-            return len(SheetMetalTools.smObjectsToRecompute) > 0
+            return len(self.unfoldObjects()) > 0
 
 
     class SMUnfoldUnattendedCommandClass:

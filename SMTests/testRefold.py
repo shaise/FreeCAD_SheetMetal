@@ -258,3 +258,130 @@ class TestBendRefold(unittest.TestCase):
             self.assertAlmostEqual(unfold.Shape.Volume, wall.Shape.Volume, places=4)
         finally:
             FreeCAD.closeDocument(doc.Name)
+
+
+@unittest.skipIf(SheetMetalRefold is None, "needs networkx")
+class TestWorkbenchIntegration(unittest.TestCase):
+    """Unfold and Refold with other parts of the workbench."""
+
+    def test_wall_made_on_the_flat_follows_its_edge(self):
+        part = bracket()
+        name = bottomFace(part)
+        bac = BendAllowanceCalculator.from_single_value(0.5, "ansi")
+        flat = SheetMetalRefold.unfoldInPlace(part, name, bac)
+        bb = flat.BoundBox
+        # A wall standing on the far edge of the flat (the flange end).
+        wall = Part.makeBox(2.0, bb.YLength, 15.0, Vector(bb.XMax - 2.0, bb.YMin, bb.ZMax))
+        back = SheetMetalRefold.refold(flat.fuse(wall).removeSplitter(), part, name, bac)
+        self.assertTrue(back.isValid())
+        self.assertEqual(len(back.Solids), 1)
+        self.assertAlmostEqual(back.Volume, part.Volume + wall.Volume, delta=1e-4)
+        # The wall stays on the end of the flange, at its top.
+        self.assertGreater(back.cut(part).BoundBox.ZMin, part.BoundBox.ZMax - 3.0)
+
+    def test_roll_flat_with_tab_and_wall(self):
+        import SheetMetalRoll
+
+        k = lambda _r, _t: 0.5
+        shape = SheetMetalRoll.smCreateRoll(type_="Cylinder", thickness=2.0, diameter=100.0,
+                                            height=80.0, gap=10.0, kfactor=0.5)
+        name = [f"Face{i + 1}" for i, f in enumerate(shape.Faces)
+                if SheetMetalRoll.isRollFace(f)][0]
+        flat, _sketch, _t = SheetMetalRoll.unrollShape(shape, name, k)
+        face = max(flat.Faces, key=lambda f: f.Area)
+        normal = face.normalAt(0, 0)
+        # A seam edge: a straight edge of the flat along the roll axis.
+        axis = shape.Faces[int(name[4:]) - 1].Surface.Axis
+        seam = max((e for e in face.Edges if e.Curve.TypeId == "Part::GeomLine"
+                    and abs(abs(e.Curve.Direction.dot(axis)) - 1.0) < 1e-6),
+                   key=lambda e: e.Length)
+        p0, p1 = seam.Vertexes[0].Point, seam.Vertexes[1].Point
+        out = normal.cross(p1 - p0).normalize()
+        if (face.CenterOfMass - p0).dot(out) > 0:
+            out = -out
+        # A wall standing up on the seam edge, square to the sheet.
+        base = Part.Face(Part.makePolygon([p0, p1, p1 - out * 2.0, p0 - out * 2.0, p0]))
+        side = 1.0 if (p0 - flat.BoundBox.Center).dot(normal) > 0 else -1.0
+        # It starts at the far side of the sheet so it touches its edge.
+        wall = base.translated(out * 2.0 - normal * side * 2.0).extrude(normal * side * 14.0)
+        refolded = SheetMetalRoll.refoldShape(flat.fuse(wall).removeSplitter(), shape, name, k)
+        self.assertTrue(refolded.isValid())
+        self.assertEqual(len(refolded.Solids), 1)
+        self.assertAlmostEqual(refolded.Volume, shape.Volume + wall.Volume, delta=1e-3)
+
+    def test_flat_of_a_roll_unfolds_as_a_plain_sheet(self):
+        import SheetMetalRoll
+        import SheetMetalUnfoldCmd
+
+        doc = FreeCAD.newDocument("RollFlatTest")
+        try:
+            body = doc.addObject("PartDesign::Body", "Body")
+            roll = body.newObject("PartDesign::FeaturePython", "Roll")
+            SheetMetalRoll.SMRoll(roll)
+            doc.recompute()
+            name = [f"Face{i + 1}" for i, f in enumerate(roll.Shape.Faces)
+                    if SheetMetalRoll.isRollFace(f)][0]
+            self.assertTrue(SheetMetalRoll.isRolledSheet(roll))
+            feature = body.newObject("PartDesign::FeaturePython", "UnfoldFeature")
+            SheetMetalRoll.SMUnfoldFeature(feature, name)
+            doc.recompute()
+            self.assertFalse(SheetMetalRoll.isRolledSheet(feature))
+            self.assertIs(SheetMetalRoll.openUnfoldFeature(feature), feature)
+            top = max(range(len(feature.Shape.Faces)),
+                      key=lambda i: feature.Shape.Faces[i].Area)
+            second = body.newObject("PartDesign::FeaturePython", "UnfoldFeature")
+            SheetMetalRoll.SMUnfoldFeature(second, f"Face{top + 1}")
+            doc.recompute()
+            self.assertNotIn("Invalid", second.State)
+            self.assertAlmostEqual(second.Shape.Volume, feature.Shape.Volume, places=6)
+            # Nested flats: the open one is the newest, then the older one.
+            refold = body.newObject("PartDesign::FeaturePython", "Refold")
+            SheetMetalRoll.SMRefoldFeature(refold, second)
+            doc.recompute()
+            self.assertNotIn("Invalid", refold.State)
+            self.assertIs(SheetMetalRoll.openUnfoldFeature(refold), feature)
+            refold2 = body.newObject("PartDesign::FeaturePython", "Refold")
+            SheetMetalRoll.SMRefoldFeature(refold2, feature)
+            doc.recompute()
+            self.assertIsNone(SheetMetalRoll.openUnfoldFeature(refold2))
+            self.assertTrue(SheetMetalRoll.isRolledSheet(refold2))
+            self.assertAlmostEqual(refold2.Shape.Volume, roll.Shape.Volume,
+                                   delta=roll.Shape.Volume * 1e-6)
+        finally:
+            FreeCAD.closeDocument(doc.Name)
+
+    def test_manual_update_waits_for_unfold_update(self):
+        import SheetMetalTools
+        import SheetMetalUnfoldCmd
+
+        doc = FreeCAD.newDocument("ManualUnfoldTest")
+        try:
+            body = doc.addObject("PartDesign::Body", "Body")
+            wall = tray(doc, body)
+            name = bottomFace(wall.Shape)
+            unfold = doc.addObject("Part::FeaturePython", "Unfold")
+            SheetMetalUnfoldCmd.SMUnfold(unfold, wall, [name])
+            unfold.GenerateSketch = False
+            unfold.MaterialSheet = "_manual"
+            unfold.KFactor = 0.5
+            doc.recompute()
+            unfold.ManualRecompute = True
+            volume = unfold.Shape.Volume
+            hole = body.newObject("PartDesign::SubtractiveCylinder", "Hole")
+            hole.Radius = 5.0
+            hole.Height = 20.0
+            hole.Placement = FreeCAD.Placement(Vector(50.0, 30.0, -10.0), FreeCAD.Rotation())
+            doc.recompute()
+            self.assertAlmostEqual(unfold.Shape.Volume, volume, places=6)
+            self.assertIn(unfold, SheetMetalTools.smObjectsToRecompute)
+            # What Unfold Update does.
+            SheetMetalTools.smForceRecompute = True
+            try:
+                unfold.touch()
+                doc.recompute()
+            finally:
+                SheetMetalTools.smForceRecompute = False
+            self.assertAlmostEqual(unfold.Shape.Volume, hole.Shape.Volume, places=4)
+            self.assertNotIn(unfold, SheetMetalTools.smObjectsToRecompute)
+        finally:
+            FreeCAD.closeDocument(doc.Name)

@@ -545,7 +545,11 @@ class _RollMapping:
         The flat sheet touches the neutral surface at the middle of the
         face, with its material on the same side as the rolled sheet.
         """
-        um, vm = self.umid, self.vmid
+        return self.placementAt(self.umid, self.vmid)
+
+    def placementAt(self, um, vm):
+        """Placement that brings the flat pattern tangent to the roll at
+        the surface point (um, vm)."""
         h = 1e-4
         p2 = self.map(um, vm)
         a2 = (self.map(um + h, vm) - self.map(um - h, vm)).normalize()
@@ -672,6 +676,22 @@ def latestFoldedFeature(body):
         if flatFrom is None:
             return feature
         feature = flatFrom.BaseFeature
+    return None
+
+
+def openUnfoldFeature(feature):
+    """The Unfold feature whose flat ``feature`` is part of (an Unfold
+    feature in its history that was not refolded yet), or None."""
+    while feature is not None:
+        name = _proxyName(feature)
+        if name == "SMUnfoldFeature":
+            return feature
+        if name == "SMRefoldFeature":
+            # Skip the flat this Refold closes.
+            unfold = getattr(feature, "UnfoldFeature", None)
+            feature = unfold.BaseFeature if unfold is not None else None
+            continue
+        feature = getattr(feature, "BaseFeature", None)
     return None
 
 
@@ -833,15 +853,45 @@ def refoldShape(flatShape, rollShape, faceName, kfactorFunc):
     """
     face, thickness, kfactor, mapping = unrollSetup(rollShape, faceName, kfactorFunc)
     placement, direction = mapping.placement()
-    local = flatShape.transformed(placement.inverse().toMatrix())
-    wires = local.slice(direction, 0.0)
+    toLocal = placement.inverse().toMatrix()
+    local = flatShape.transformed(toLocal)
+    # The flat of the roll as it is now: material of the edited flat
+    # inside it is rolled, material outside it (walls, hems, tabs made
+    # on the flat) follows the edge of the sheet it is attached to.
+    # Material added in the plane of the sheet is rolled with it.
+    region, _face, _t = unrollShape(rollShape, faceName, kfactorFunc)
+    region = region.transformed(toLocal)
+    zmin, zmax = region.BoundBox.ZMin - 1e-6, region.BoundBox.ZMax + 1e-6
+    extra = []
+    if local.Solids:
+        extra = [solid for solid in local.cut(region).Solids if solid.Volume > 1e-6
+                 and (solid.BoundBox.ZMin < zmin or solid.BoundBox.ZMax > zmax)]
+    sheet = local.cut(Part.makeCompound(extra)) if extra else local
+    wires = sheet.slice(direction, 0.0)
     if not wires:
         raise RollException("The flat shape does not lie on the unfolded sheet")
     plane = Part.makeFace(wires, "Part::FaceMakerBullseye")
-    if len(plane.Faces) != 1:
-        raise RollException("The flat shape must be a single piece of sheet")
-    return wrapFlatFace(plane.Faces[0], mapping, -kfactor * thickness,
-                        (1.0 - kfactor) * thickness)
+    pieces = [wrapFlatFace(f, mapping, -kfactor * thickness, (1.0 - kfactor) * thickness)
+              for f in plane.Faces]
+    for solid in extra:
+        _d, pairs, _info = solid.distToShape(region)
+        q = pairs[0][1]
+        u, v = mapping.inverse(q.x, q.y)
+        # Only material along a straight generator of the roll (the
+        # seam edges) can stay attached all along.
+        contact = [mapping.inverse(p.x, p.y)[0] for p in
+                   (vx.Point for vx in solid.Vertexes)
+                   if region.distToShape(Part.Vertex(p))[0] < 1e-6]
+        if contact and max(contact) - min(contact) > 1e-6:
+            FreeCAD.Console.PrintWarning(
+                "Refold: material added along a curved edge of a rolled sheet "
+                "can not be rolled with it; it is kept flat\n")
+        attach, _n = mapping.placementAt(u, v)
+        pieces.append(solid.transformed(attach.toMatrix()))
+    if len(pieces) == 1:
+        return pieces[0]
+    result = pieces[0].fuse(pieces[1:], 1e-6).removeSplitter()
+    return result.Solids[0] if len(result.Solids) == 1 else result
 
 
 def _wallFace(e0, e1):
@@ -1088,7 +1138,51 @@ class SMRefold:
 def isRollPart(obj, shape, faceName):
     """True when the face belongs to a rolled sheet (it is unfolded by
     unrolling it, not with the bend unfolder)."""
-    return isRollFace(shape.getElement(faceName)) or findObjectOfClass(obj, "SMRoll") is not None
+    return isRollFace(shape.getElement(faceName)) or isRolledSheet(obj)
+
+
+def _historyBase(item):
+    """The object ``item`` was made from, or None."""
+    for attr in ("BaseFeature", "Base", "baseObject"):
+        value = getattr(item, attr, None)
+        names = []
+        if isinstance(value, (tuple, list)):
+            if not value:
+                continue
+            names = value[1] if len(value) > 1 else []
+            value = value[0]
+        if value is None or not hasattr(value, "Name"):
+            continue
+        if value.TypeId == "PartDesign::Body":
+            # A link to a face of a Body feature ("Feature.FaceN").
+            feature = None
+            if names:
+                feature, _sub = SheetMetalTools.smGetSubElementName(names[0])
+            return feature if feature is not None else value.Tip
+        return value
+    return None
+
+
+def isRolledSheet(obj):
+    """True when ``obj`` holds a rolled sheet: a Roll is in its history
+    and it was not unfolded since (a Refold of a rolled sheet rolls it
+    again)."""
+    seen = set()
+    item = obj
+    while item is not None and item.Name not in seen:
+        seen.add(item.Name)
+        name = _proxyName(item)
+        if name == "SMRoll":
+            return True
+        if name == "SMUnfoldFeature":
+            return False
+        if name == "SMRefoldFeature" and getattr(item, "UnfoldFeature", None) is not None:
+            item = item.UnfoldFeature.BaseFeature
+        elif name == "SMRefold" and getattr(item, "Unfold", None) is not None:
+            item = unfoldBase(item.Unfold)[0]
+        else:
+            item = _historyBase(item)
+    return False
 
 
 def _bodyShape(obj):
@@ -1386,8 +1480,7 @@ if SheetMetalTools.isGuiLoaded():
         def Activated(self):
             flat = Gui.Selection.getSelection()[0]
             body = SheetMetalTools.smGetParentBody(flat)
-            unfoldFeature = (findObjectOfClass(flat, "SMUnfoldFeature")
-                             if body is not None else None)
+            unfoldFeature = openUnfoldFeature(flat) if body is not None else None
             if unfoldFeature is not None:
                 if body.Tip is not flat:
                     SheetMetalTools.smWarnDialog(translate(
@@ -1419,8 +1512,10 @@ if SheetMetalTools.isGuiLoaded():
         def IsActive(self):
             sel = Gui.Selection.getSelection()
             return len(sel) == 1 and (
-                findObjectOfClass(sel[0], "SMUnfold") is not None
-                or findObjectOfClass(sel[0], "SMUnfoldFeature") is not None)
+                openUnfoldFeature(sel[0]) is not None
+                or _proxyName(sel[0]) == "SMUnfold"
+                or (SheetMetalTools.smGetParentBody(sel[0]) is None
+                    and findObjectOfClass(sel[0], "SMUnfold") is not None))
 
     Gui.addCommand("SheetMetal_Refold", SMRefoldCommandClass())
 
