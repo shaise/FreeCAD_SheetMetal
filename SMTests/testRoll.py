@@ -162,10 +162,9 @@ class TestRoll(unittest.TestCase):
             roll.Placement.Base = Vector(10, 20, 30)
             doc.recompute()
             self.assertTrue(roll.Shape.isValid())
-            seams = seamFaces(roll)
-            self.assertEqual(len(seams), 2)
+            face = rollFaces(roll.Shape)[0]
             unfold = doc.addObject("Part::FeaturePython", "Unfold")
-            SheetMetalUnfoldCmd.SMUnfold(unfold, roll, [seams[0]])
+            SheetMetalUnfoldCmd.SMUnfold(unfold, roll, [face])
             unfold.GenerateSketch = False
             unfold.MaterialSheet = "_manual"
             unfold.KFactorStandard = "ansi"
@@ -177,18 +176,14 @@ class TestRoll(unittest.TestCase):
                 height=60.0, gap=roll.Gap.Value, kfactor=0.42)
             area = 0.5 * math.radians(angle) * (r_out ** 2 - r_in ** 2)
             self.assertAlmostEqual(unfold.Shape.Volume, area * 1.5, places=2)
-            # Any other face of the roll is refused.
-            unfold.baseObject = (roll, [rollFaces(roll.Shape)[0]])
+            # Flat faces of a rolled sheet are refused with a clear error.
+            planar = next(f"Face{i + 1}" for i, f in enumerate(roll.Shape.Faces)
+                          if isinstance(f.Surface, Part.Plane))
+            unfold.baseObject = (roll, [planar])
             doc.recompute()
             self.assertIn("Invalid", unfold.State)
         finally:
             FreeCAD.closeDocument(doc.Name)
-
-
-def seamFaces(roll):
-    geo = roll.Proxy.getRollGeometry(roll)
-    shape = roll.Shape.transformed(roll.Placement.toMatrix().inverse())
-    return [f"Face{i + 1}" for i, f in enumerate(shape.Faces) if geo.isSeamFace(f)]
 
 
 class TestRollFromSketch(unittest.TestCase):
@@ -322,56 +317,22 @@ class TestRollBends(unittest.TestCase):
         geo = roll.Proxy.getRollGeometry(roll)
         self.assertEqual(sum(1 for b in geo.bends if b is not None), 2)
 
-    def test_strip_width_uses_bend_allowance(self):
-        t, r, k = 2.0, 1.0, 0.4
-        roll = self.makeRoll([((50, 0), (50, 60)), ((50, 60), (60, 60)), ((60, 60), (60, 70))],
-                             radius=r, thickness=t)
-        seam = seamFaces(roll)[0]
-        solid, flat, bends = SheetMetalRoll.unfoldRoll(roll, roll.Shape, seam, constantK(k))
-        expected_width = 80.0 - 2 * (t + r) - 2 * r + math.pi * (r + k * t)
-        self.assertAlmostEqual(flat.BoundBox.YLength, expected_width, places=6)
-        self.assertEqual(len(bends), 2)
-        self.assertEqual(sorted(abs(round(a)) for _l, a in bends), [90, 90])
-        self.assertTrue(solid.isValid())
-        self.assertAlmostEqual(solid.Volume, flat.Area * t, places=3)
-        # The strip starts at the seam face.
-        self.assertLess(solid.distToShape(roll.Shape.getElement(seam))[0], 1e-6)
-
-    def test_only_seam_faces_unfold(self):
-        roll = self.makeRoll([((50, 0), (50, 60)), ((50, 60), (60, 60))])
-        seams = seamFaces(roll)
-        self.assertEqual(len(seams), 2)
-        for i, face in enumerate(roll.Shape.Faces):
-            name = f"Face{i + 1}"
-            if name in seams:
-                SheetMetalRoll.unfoldRoll(roll, roll.Shape, name, constantK(0.5))
-            else:
-                with self.assertRaises(SheetMetalRoll.RollException):
-                    SheetMetalRoll.unfoldRoll(roll, roll.Shape, name, constantK(0.5))
-
-    def test_closed_roll_has_no_seam(self):
-        roll = self.makeRoll([((50, 0), (50, 60))], gap=0.0)
-        self.assertEqual(seamFaces(roll), [])
-        with self.assertRaises(SheetMetalRoll.RollException):
-            SheetMetalRoll.unfoldRoll(roll, roll.Shape, "Face1", constantK(0.5))
-
     def test_radius_too_large(self):
         sketch = makeSketch(self.doc, [((50, 0), (50, 60)), ((50, 60), (53, 60))])
         with self.assertRaises(SheetMetalRoll.RollException):
             SheetMetalRoll.smCreateRollFromSketch(sketch, thickness=2.0, radius=5.0)
 
-    def test_unfold_command_on_bent_roll(self):
-        import SheetMetalUnfoldCmd
-
+    def test_bent_roll_unfolds_each_part(self):
         roll = self.makeRoll([((50, 0), (50, 60)), ((50, 60), (60, 60)), ((60, 60), (60, 70))])
-        unfold = self.doc.addObject("Part::FeaturePython", "Unfold")
-        SheetMetalUnfoldCmd.SMUnfold(unfold, roll, [seamFaces(roll)[1]])
-        unfold.GenerateSketch = False
-        unfold.MaterialSheet = "_manual"
-        unfold.KFactor = 0.4
-        self.doc.recompute()
-        self.assertTrue(unfold.Shape.isValid())
-        self.assertNotIn("Invalid", unfold.State)
+        faces = rollFaces(roll.Shape)
+        self.assertEqual(len(faces), 4)
+        for name in faces:
+            solid, _flat, _t = SheetMetalRoll.unrollShape(roll.Shape, name, constantK(0.4))
+            self.assertTrue(solid.isValid())
+        for i, face in enumerate(roll.Shape.Faces):
+            if not SheetMetalRoll.isRollFace(face):
+                with self.assertRaises(SheetMetalRoll.RollException):
+                    SheetMetalRoll.unrollShape(roll.Shape, f"Face{i + 1}", constantK(0.4))
 
     def test_gap_or_angle_defines_the_roll(self):
         roll = self.makeRoll([((50, 0), (50, 60))], thickness=2.0, gap=3.0)
@@ -391,3 +352,102 @@ class TestRollBends(unittest.TestCase):
         roll.Gap = 1.0
         self.doc.recompute()
         self.assertAlmostEqual(roll.Gap.Value, math.radians(60.0) * neutral, places=6)
+
+
+class TestRefold(unittest.TestCase):
+    def roundTrip(self, flatEdit=None, **args):
+        shape = SheetMetalRoll.smCreateRoll(**args)
+        name = rollFaces(shape)[0]
+        flat, _sketch, t = SheetMetalRoll.unrollShape(shape, name, constantK(args["kfactor"]))
+        if flatEdit is not None:
+            flat = flatEdit(flat)
+        refolded = SheetMetalRoll.refoldShape(flat, shape, name, constantK(args["kfactor"]))
+        self.assertTrue(refolded.isValid())
+        return shape, flat, refolded
+
+    def test_cylinder_round_trip(self):
+        shape, _flat, refolded = self.roundTrip(type_="Cylinder", thickness=2.0,
+                                                diameter=100.0, height=80.0, gap=1.0,
+                                                kfactor=0.4)
+        self.assertAlmostEqual(refolded.Volume, shape.Volume, delta=shape.Volume * 1e-6)
+        self.assertAlmostEqual(refolded.common(shape).Volume, shape.Volume,
+                               delta=shape.Volume * 1e-6)
+
+    def test_cone_round_trip(self):
+        for k in (0.3, 0.5):
+            shape, _flat, refolded = self.roundTrip(type_="Cone", thickness=2.0,
+                                                    diameter=100.0, topDiameter=60.0,
+                                                    height=80.0, gap=1.0, kfactor=k)
+            self.assertAlmostEqual(refolded.Volume, shape.Volume, delta=shape.Volume * 1e-5)
+            self.assertAlmostEqual(refolded.common(shape).Volume, shape.Volume,
+                                   delta=shape.Volume * 1e-5)
+
+    def test_hole_made_on_the_flat(self):
+        def drill(flat):
+            # A hole through the middle of the flat, square to it.
+            face = max(flat.Faces, key=lambda f: f.Area)
+            centre = face.CenterOfMass
+            normal = face.normalAt(0, 0)
+            tool = Part.makeCylinder(5.0, 20.0, centre - normal * 10.0, normal)
+            return flat.cut(tool)
+
+        shape, flat, refolded = self.roundTrip(flatEdit=drill, type_="Cylinder",
+                                               thickness=2.0, diameter=100.0, height=80.0,
+                                               gap=1.0, kfactor=0.5)
+        self.assertEqual(len(refolded.Faces), len(shape.Faces) + 1)
+        # With K = 0.5 the radial hole keeps the area it had on the flat.
+        self.assertAlmostEqual(shape.Volume - refolded.Volume, 25.0 * math.pi * 2.0,
+                               delta=1e-3)
+
+    def test_slot_with_arcs_made_on_the_flat(self):
+        def slot(flat):
+            face = max(flat.Faces, key=lambda f: f.Area)
+            centre = face.CenterOfMass
+            normal = face.normalAt(0, 0)
+            # Obround slot 30 x 8, turned 30 degrees in the flat plane.
+            side = normal.cross(FreeCAD.Vector(0, 0, 1))
+            if side.Length < 1e-6:
+                side = normal.cross(FreeCAD.Vector(1, 0, 0))
+            side.normalize()
+            side = FreeCAD.Rotation(normal, 30).multVec(side)
+            other = normal.cross(side)
+            base = centre - normal * 10.0
+            tool = Part.makeCylinder(4.0, 20.0, base - side * 15.0, normal)
+            tool = tool.fuse(Part.makeCylinder(4.0, 20.0, base + side * 15.0, normal))
+            box = Part.makePolygon([base - side * 15 - other * 4, base + side * 15 - other * 4,
+                                    base + side * 15 + other * 4, base - side * 15 + other * 4,
+                                    base - side * 15 - other * 4])
+            tool = tool.fuse(Part.Face(box).extrude(normal * 20.0)).removeSplitter()
+            return flat.cut(tool)
+
+        shape, _flat, refolded = self.roundTrip(flatEdit=slot, type_="Cylinder",
+                                                thickness=2.0, diameter=100.0, height=80.0,
+                                                gap=1.0, kfactor=0.5)
+        area = 30.0 * 8.0 + math.pi * 16.0
+        self.assertAlmostEqual(shape.Volume - refolded.Volume, area * 2.0, delta=1e-3)
+
+    def test_refold_feature(self):
+        import SheetMetalUnfoldCmd
+
+        doc = FreeCAD.newDocument("RefoldTest")
+        try:
+            roll = doc.addObject("Part::FeaturePython", "Roll")
+            SheetMetalRoll.SMRoll(roll)
+            roll.RollType = "Cone"
+            roll.Thickness = 1.5
+            doc.recompute()
+            unfold = doc.addObject("Part::FeaturePython", "Unfold")
+            SheetMetalUnfoldCmd.SMUnfold(unfold, roll, [rollFaces(roll.Shape)[0]])
+            unfold.GenerateSketch = False
+            unfold.MaterialSheet = "_manual"
+            unfold.KFactor = 0.35
+            doc.recompute()
+            refold = doc.addObject("Part::FeaturePython", "Refold")
+            SheetMetalRoll.SMRefold(refold, unfold, unfold)
+            doc.recompute()
+            self.assertNotIn("Invalid", refold.State)
+            self.assertTrue(refold.Shape.isValid())
+            self.assertAlmostEqual(refold.Shape.Volume, roll.Shape.Volume,
+                                   delta=roll.Shape.Volume * 1e-5)
+        finally:
+            FreeCAD.closeDocument(doc.Name)

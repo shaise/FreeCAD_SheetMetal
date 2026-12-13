@@ -285,7 +285,7 @@
    <item>
     <widget class="QLabel" name="hintLabel">
      <property name="text">
-      <string>To roll a sketch, select it before starting the command. Its lines are the profile; the axis is its first construction line or its vertical axis. To get the flat blank, select one of the faces at the seam gap and use Unfold.</string>
+      <string>To roll a sketch, select it before starting the command. Its lines are the profile; the axis is its first construction line or its vertical axis. To get the flat blank, select the inside or outside face of a cylindrical or conical part and use Unfold; Refold rolls an edited flat back.</string>
      </property>
      <property name="wordWrap">
       <bool>true</bool>

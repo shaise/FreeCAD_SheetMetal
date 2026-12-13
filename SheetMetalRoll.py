@@ -345,155 +345,6 @@ class RollGeometry:
         shell.transformShape(self.localToShape(), True)
         return shell
 
-    # -- flat pattern ---------------------------------------------------------------------------
-
-    def straightPieces(self):
-        """(start, end) of every straight part of the inside surface."""
-        pieces = []
-        for i in range(len(self.dirs)):
-            t0, t1 = self.trims[i]
-            p0 = _add2(_add2(self.points[i], self.normals[i], self.innerOffset), self.dirs[i], t0)
-            p1 = _add2(_add2(self.points[i + 1], self.normals[i], self.innerOffset),
-                       self.dirs[i], -t1)
-            pieces.append((p0, p1))
-        return pieces
-
-    def development(self, kfactor):
-        """Pieces of the developed profile, in order.
-
-        Returns a list of ("S", length, start, end, index) for straight
-        parts (points on the neutral surface) and ("B", length, bend)
-        for bends.
-        """
-        t = self.thickness
-        result = []
-        straights = self.straightPieces()
-        for i, (p0, p1) in enumerate(straights):
-            n = self.normals[i]
-            q0, q1 = _add2(p0, n, kfactor * t), _add2(p1, n, kfactor * t)
-            result.append(("S", _len2(_vec2(p0, p1)), q0, q1, i))
-            if i < len(self.bends) and self.bends[i] is not None:
-                bend = self.bends[i]
-                result.append(("B", (self.radius + kfactor * t) * bend["angle"], bend))
-        return result
-
-    def neutralCentroidRadius(self, kfactor):
-        total = moment = 0.0
-        t = self.thickness
-        for piece in self.development(kfactor):
-            if piece[0] == "S":
-                length, q0, q1 = piece[1], piece[2], piece[3]
-                total += length
-                moment += length * (q0[0] + q1[0]) / 2.0
-            else:
-                bend = piece[2]
-                i = bend["index"]
-                centre = bend["centre"]
-                # Neutral arc: radius R + K t from the concave side.
-                sign = -1.0 if bend["concaveInside"] else 1.0
-                rho = self.radius + kfactor * t
-                n0, n1 = self.normals[i - 1], self.normals[i]
-                steps = 16
-                a0 = math.atan2(-sign * n0[1], -sign * n0[0])
-                a1 = math.atan2(-sign * n1[1], -sign * n1[0])
-                da = (a1 - a0 + math.pi) % (2 * math.pi) - math.pi
-                for k in range(steps):
-                    ang = a0 + da * (k + 0.5) / steps
-                    r = centre[0] + rho * math.cos(ang)
-                    total += piece[1] / steps
-                    moment += piece[1] / steps * r
-        return moment / total
-
-    def isSeamFace(self, face):
-        """Is ``face`` (in shape coordinates) one of the faces at the gap?"""
-        if self.closed or not isinstance(face.Surface, Part.Plane):
-            return False
-        inv = self.localToShape().inverse()
-        local = face.transformed(inv)
-        normal = local.Surface.Axis
-        if abs(normal.z) > 1e-6:
-            return False
-        for v in local.Vertexes:
-            # The plane must contain the axis.
-            if abs(v.Point.x * normal.x + v.Point.y * normal.y) > 1e-5:
-                return False
-        c = local.CenterOfMass
-        phi = math.degrees(math.atan2(c.y, c.x)) % 360.0
-        for target in (0.0, self.sweep % 360.0):
-            if min(abs(phi - target), 360.0 - abs(phi - target)) < 1e-4:
-                return True
-        return False
-
-    def _seamIsStart(self, face):
-        local = face.transformed(self.localToShape().inverse())
-        c = local.CenterOfMass
-        phi = math.degrees(math.atan2(c.y, c.x)) % 360.0
-        return min(phi, 360.0 - phi) < 1e-4
-
-    def isSingleSurface(self):
-        return len(self.dirs) == 1 and abs(self.dirs[0][1]) > 1e-9
-
-    def flatStrip(self, seamFace, kfactor, rollKFactor=None):
-        """Developed strip of the roll, unrolled from ``seamFace``.
-
-        Returns (flat solid in shape coordinates, flat face at the origin,
-        bend lines at the origin, list of (bend line, angle)).
-        """
-        t = self.thickness
-        if rollKFactor is None:
-            rollKFactor = kfactor
-        pieces = self.development(kfactor)
-        width = sum(p[1] for p in pieces)
-        length = math.radians(self.sweep) * self.neutralCentroidRadius(rollKFactor)
-        # Bend lines across the strip, in the middle of each bend band.
-        s = 0.0
-        bendLines = []
-        base = None
-        for piece in pieces:
-            if piece[0] == "S" and (base is None or piece[1] > base[0][1]):
-                base = (piece, s)
-            if piece[0] == "B":
-                mid = s + piece[1] / 2.0
-                bend = piece[2]
-                sign = 1.0 if bend["concaveInside"] else -1.0
-                bendLines.append((Part.makeLine(Vector(0, mid, 0), Vector(length, mid, 0)),
-                                  (180.0 - math.degrees(bend["angle"])) * sign))
-            s += piece[1]
-        flat = Part.makeFace(Part.makePolygon([Vector(0, 0, 0), Vector(length, 0, 0),
-                                               Vector(length, width, 0), Vector(0, width, 0),
-                                               Vector(0, 0, 0)]))
-        # Place the strip tangent to the roll at the seam, in the plane of
-        # its longest straight part, going away from the roll.
-        (_kind, _len, q0, q1, idx), s_b = base
-        phi = 0.0 if self._seamIsStart(seamFace) else math.radians(self.sweep)
-        er = Vector(math.cos(phi), math.sin(phi), 0)
-        ez = Vector(0, 0, 1)
-        tau = Vector(-math.sin(phi), math.cos(phi), 0)
-        if self._seamIsStart(seamFace):
-            tau = -tau
-        g = self.dirs[idx]
-        n = self.normals[idx]
-        G = er * g[0] + ez * g[1]
-        N = er * n[0] + ez * n[1]
-        Q = er * q0[0] + ez * q0[1]
-        x0, x1 = 0.0, length
-        if tau.cross(G).dot(N) < 0.0:
-            tau = -tau
-            x0, x1 = -length, 0.0
-        strip = Part.makeFace(Part.makePolygon([Vector(x0, 0, 0), Vector(x1, 0, 0),
-                                                Vector(x1, width, 0), Vector(x0, width, 0),
-                                                Vector(x0, 0, 0)]))
-        solid = strip.translated(Vector(0, 0, -rollKFactor * t)).extrude(Vector(0, 0, t))
-        origin = Q - G * s_b
-        m = Matrix(tau.x, G.x, N.x, origin.x,
-                   tau.y, G.y, N.y, origin.y,
-                   tau.z, G.z, N.z, origin.z,
-                   0, 0, 0, 1)
-        solid.transformShape(m, True)
-        solid.transformShape(self.localToShape(), True)
-        return solid, flat, bendLines
-
-
 def smCreateRollFromSketch(sketch, thickness=1.0, angle=360.0, gap=0.0,
                            reference="Inside", kfactor=0.5, reversed_=False, radius=0.0):
     """Roll the profile of a sketch around its axis (contour roll).
@@ -666,6 +517,28 @@ class _RollMapping:
         phi = u * self.sin
         return Vector(slant * math.cos(phi), slant * math.sin(phi), 0.0)
 
+    def inverse(self, x, y):
+        """Surface parameters (u, v) of the flat point (x, y)."""
+        if not self.isCone:
+            return (x / self.neutralRadius0 + self.umid, y)
+        slant = math.hypot(x, y)
+        if self.sin < 0.0:
+            slant, phi = -slant, math.atan2(-y, -x)
+        else:
+            phi = math.atan2(y, x)
+        v = (slant * self.sin - self.neutralRadius0) / self.sin
+        return (phi / self.sin + self.umid, v)
+
+    def offsetSurface(self, h):
+        """Copy of the face surface moved to ``h`` outside the neutral
+        surface, with the same (u, v) parameters."""
+        d = self.delta + h
+        surface = self.face.Surface.copy()
+        surface.Radius = self.radius + d * self.cos
+        if self.isCone:
+            surface.Center = self.loc - self.axis * (d * self.sin)
+        return surface
+
     def placement(self):
         """Placement that brings the flat pattern tangent to the roll.
 
@@ -747,13 +620,15 @@ def unrollFace(face, thickness, kfactor):
 def _unrollSolid(face, thickness, kfactor):
     flat, placement, direction = unrollFace(face, thickness, kfactor)
     solid = flat.translated(direction * (-kfactor * thickness)).extrude(direction * thickness)
-    solid.Placement = placement.multiply(solid.Placement)
+    # Move the geometry itself: a feature drops the placement of the
+    # shape it is given.
+    solid.transformShape(placement.toMatrix(), True)
     bb = flat.BoundBox
     return solid, flat.translated(Vector(-bb.XMin, -bb.YMin, 0.0))
 
 
-def findRollObject(obj):
-    """The Rolled Sheet object ``obj`` is built on, if any."""
+def findObjectOfClass(obj, className):
+    """The first object of ``obj``'s history whose proxy is ``className``."""
     seen = set()
     stack = [obj]
     while stack:
@@ -763,55 +638,31 @@ def findRollObject(obj):
         if item is None or not hasattr(item, "Name") or item.Name in seen:
             continue
         seen.add(item.Name)
-        if type(getattr(item, "Proxy", None)).__name__ == "SMRoll":
+        if type(getattr(item, "Proxy", None)).__name__ == className:
             return item
-        for attr in ("BaseFeature", "Base", "baseObject"):
+        for attr in ("BaseFeature", "Base", "baseObject", "Flat"):
             value = getattr(item, attr, None)
             if value is not None:
                 stack.append(value)
     return None
 
 
-def unfoldRoll(roll, shape, faceName, kfactorFunc):
-    """Flat pattern of a Rolled Sheet, unrolled from one of its seam faces.
-
-    Returns (flat solid in place, flat face at the origin, list of
-    (bend line, bend angle) at the origin).
-    """
-    geo = roll.Proxy.getRollGeometry(roll)
+def unrollSetup(shape, faceName, kfactorFunc):
+    """Thickness, K-factor and flat mapping of a rolled sheet face."""
     face = shape.getElement(faceName)
-    if geo.closed:
-        raise RollException("A closed roll has no seam to unfold from: "
-                            "give it a seam gap or a rolled angle under 360 degrees")
-    if not geo.isSeamFace(face):
-        raise RollException("To unfold a rolled sheet, select one of the two faces "
-                            "at its seam gap")
-    t = geo.thickness
-    insideRadius = min(p[1][0] for p in geo.inner if p[0] == "L") if geo.inner else 0.0
-    rollK = kfactorFunc(max(insideRadius, eps), t)
-    if geo.isSingleSurface():
-        # Cylinder or cone: exact development, holes included.
-        best = None
-        for candidate in shape.Faces:
-            if not isRollFace(candidate):
-                continue
-            try:
-                rollThickness(shape, candidate)
-            except RollException:
-                continue
-            if _RollMapping(candidate, t, 0.0).isInside and (
-                    best is None or candidate.Area > best.Area):
-                best = candidate
-        if best is None:
-            raise RollException("Could not find the inside face of the rolled sheet")
-        solid, flat = _unrollSolid(best, t, rollK)
-        return solid, flat, []
-    bendK = kfactorFunc(geo.radius, t) if any(geo.bends) else rollK
-    if len(geo.dirs) > 1:
-        FreeCAD.Console.PrintMessage(
-            "Rolled sheet with several segments: the strip length is taken on the "
-            "neutral centroid of the profile\n")
-    return geo.flatStrip(face, bendK, rollK)
+    if not isRollFace(face):
+        raise RollException("Select the inside or outside face of a cylindrical or "
+                            "conical part of the rolled sheet")
+    thickness = rollThickness(shape, face)
+    _loc, _axis, radius, sin_a, cos_a = _surfaceData(face.Surface)
+    _umin, _umax, vmin, vmax = face.ParameterRange
+    probe = _RollMapping(face, thickness, 0.0)
+    # Smallest inside radius of the sheet, used for the K-factor lookup.
+    radii = [radius + v * sin_a for v in (vmin, vmax)]
+    inside = min(radii) + (0.0 if probe.isInside else -thickness * cos_a)
+    kfactor = kfactorFunc(inside, thickness)
+    mapping = _RollMapping(face, thickness, kfactor)
+    return face, thickness, kfactor, mapping
 
 
 def unrollShape(shape, faceName, kfactorFunc):
@@ -821,17 +672,131 @@ def unrollShape(shape, faceName, kfactorFunc):
     Returns (flat solid placed tangent to the roll, flat face at the
     origin for the sketch, thickness).
     """
-    face = shape.getElement(faceName)
-    thickness = rollThickness(shape, face)
-    _loc, _axis, radius, sin_a, cos_a = _surfaceData(face.Surface)
-    umin, umax, vmin, vmax = face.ParameterRange
-    probe = _RollMapping(face, thickness, 0.0)
-    # Smallest inside radius of the sheet, used for the K-factor lookup.
-    radii = [radius + v * sin_a for v in (vmin, vmax)]
-    inside = min(radii) + (0.0 if probe.isInside else -thickness * cos_a)
-    kfactor = kfactorFunc(inside, thickness)
+    face, thickness, kfactor, _mapping = unrollSetup(shape, faceName, kfactorFunc)
     solid, sketchFace = _unrollSolid(face, thickness, kfactor)
     return solid, sketchFace, thickness
+
+
+def _pcurve(points):
+    """2D line or interpolated curve through (u, v) points."""
+    from FreeCAD import Base
+
+    p0, p1 = points[0], points[-1]
+    chord = (p1[0] - p0[0], p1[1] - p0[1])
+    clen = math.hypot(*chord)
+    straight = clen > 1e-12 and all(
+        abs((p[0] - p0[0]) * chord[1] - (p[1] - p0[1]) * chord[0]) / clen < 1e-9
+        for p in points)
+    if straight:
+        return Part.Geom2d.Line2dSegment(Base.Vector2d(*p0), Base.Vector2d(*p1))
+    curve = Part.Geom2d.BSplineCurve2d()
+    curve.interpolate([Base.Vector2d(*p) for p in points])
+    return curve
+
+
+def _cylinderArcPcurve(edge, mapping):
+    """Exact (u, v) curve of a flat circle or arc on a cylinder.
+
+    The flat to (u, v) map of a cylinder only scales x, so circles
+    become ellipses with axes along u and v.
+    """
+    from FreeCAD import Base
+
+    curve = edge.Curve
+    if curve.TypeId != "Part::GeomCircle" or abs(abs(curve.Axis.z) - 1.0) > 1e-9:
+        return None
+    c, rho, rn = curve.Center, curve.Radius, mapping.neutralRadius0
+    cu, cv = mapping.inverse(c.x, c.y)
+    centre = Base.Vector2d(cu, cv)
+    if rho / rn <= rho:
+        # Major axis along v, turning counterclockwise.
+        ellipse = Part.Geom2d.Ellipse2d(Base.Vector2d(cu, cv + rho),
+                                        Base.Vector2d(cu - rho / rn, cv), centre)
+    else:
+        ellipse = Part.Geom2d.Ellipse2d(Base.Vector2d(cu + rho / rn, cv),
+                                        Base.Vector2d(cu, cv + rho), centre)
+    first, last = edge.ParameterRange
+    if edge.isClosed():
+        return ellipse
+    pts = [edge.valueAt(t) for t in (first, (first + last) / 2.0, last)]
+    params = [ellipse.parameter(Base.Vector2d(*mapping.inverse(p.x, p.y))) for p in pts]
+    t0, tm, t1 = params
+    twopi = 2.0 * math.pi
+    if (tm - t0) % twopi < (t1 - t0) % twopi:
+        a, b = t0, t0 + (t1 - t0) % twopi
+    else:
+        a, b = t1, t1 + (t0 - t1) % twopi
+    arc = Part.Geom2d.ArcOfEllipse2d(ellipse, a, b)
+    return arc
+
+
+def refoldShape(flatShape, rollShape, faceName, kfactorFunc):
+    """Roll a (possibly edited) flat pattern back onto its rolled sheet.
+
+    ``flatShape`` is the flat solid as Unfold placed it, for example
+    with holes or cutouts made on it.  Its outline at the neutral plane
+    is wrapped onto the neutral surface of the roll face ``faceName`` of
+    ``rollShape``, and the sheet is rebuilt with square edges.
+    """
+    face, thickness, kfactor, mapping = unrollSetup(rollShape, faceName, kfactorFunc)
+    placement, direction = mapping.placement()
+    local = flatShape.transformed(placement.inverse().toMatrix())
+    wires = local.slice(direction, 0.0)
+    if not wires:
+        raise RollException("The flat shape does not lie on the unfolded sheet")
+    plane = Part.makeFace(wires, "Part::FaceMakerBullseye")
+    if len(plane.Faces) != 1:
+        raise RollException("The flat shape must be a single piece of sheet")
+    plane = plane.Faces[0]
+    outer = plane.OuterWire
+    holes = [w for w in plane.Wires if not w.isSame(outer)]
+    surfaces = [mapping.offsetSurface(-kfactor * thickness),
+                mapping.offsetSurface((1.0 - kfactor) * thickness)]
+
+    def wirePcurves(wire):
+        curves = []
+        for edge in wire.OrderedEdges:
+            exact = None if mapping.isCone else _cylinderArcPcurve(edge, mapping)
+            if exact is not None:
+                curves.append(exact)
+                continue
+            isLine = edge.Curve.TypeId == "Part::GeomLine"
+            n = 2 if isLine and not mapping.isCone else _SAMPLES
+            first, last = edge.ParameterRange
+            if edge.Orientation == "Reversed":
+                first, last = last, first
+            pts = [edge.valueAt(first + (last - first) * i / n) for i in range(n + 1)]
+            uv = [mapping.inverse(p.x, p.y) for p in pts]
+            curves.append(_pcurve(uv))
+        return curves
+
+    loops = [wirePcurves(outer)] + [wirePcurves(h) for h in holes]
+
+    def faceOn(surface):
+        wiresOn = [Part.Wire([c.toShape(surface, c.FirstParameter, c.LastParameter)
+                              for c in loop]) for loop in loops]
+        f = Part.Face(surface, wiresOn[0])
+        if len(wiresOn) > 1:
+            f.cutHoles(wiresOn[1:])
+        f.validate()
+        return f
+
+    faces = [faceOn(surf) for surf in surfaces]
+    for loop in loops:
+        for c in loop:
+            e0 = c.toShape(surfaces[0], c.FirstParameter, c.LastParameter)
+            e1 = c.toShape(surfaces[1], c.FirstParameter, c.LastParameter)
+            faces.append(Part.makeRuledSurface(e0, e1))
+    shell = Part.Shell(faces)
+    shell.sewShape()
+    # Orient all faces the same way (the walls come from loops that run
+    # either way round).
+    shell.fix(1e-7, 1e-7, 1e-7)
+    solid = Part.Solid(shell)
+    solid.fix(1e-7, 1e-7, 1e-7)
+    if solid.Volume < 0.0:
+        solid.complement()
+    return solid
 
 
 def flatPatternEdges(face, tolerance=0.01):
@@ -950,6 +915,46 @@ class SMRoll:
         fp.Shape = geo.solid()
 
 
+class SMRefold:
+    """Rolls an edited flat pattern of a rolled sheet back onto the roll.
+
+    Unfold a cylindrical or conical face, change the flat (holes,
+    cutouts...), then Refold: the outline of the flat is wrapped back on
+    the roll with the same K-factor the Unfold used.
+    """
+
+    def __init__(self, obj, flat, unfold):
+        self.addVerifyProperties(obj)
+        obj.Flat = flat
+        obj.Unfold = unfold
+        obj.Proxy = self
+
+    def addVerifyProperties(self, obj):
+        SheetMetalTools.smAddProperty(obj, "App::PropertyLink", "Flat",
+            translate("SMRefold", "Flat sheet to roll back (the Unfold, or a feature "
+                      "made on it)", "Property"))
+        SheetMetalTools.smAddProperty(obj, "App::PropertyLink", "Unfold",
+            translate("SMRefold", "Unfold of a rolled sheet the flat comes from",
+                      "Property"))
+
+    def getElementMapVersion(self, _fp, ver, _prop, restored):
+        if not restored:
+            return smElementMapVersion + ver
+        return None
+
+    def execute(self, fp):
+        self.addVerifyProperties(fp)
+        unfold = fp.Unfold
+        if unfold is None or fp.Flat is None:
+            raise RollException("Refold needs a flat sheet and its Unfold")
+        baseObj, baseFace = SheetMetalTools.smGetSubElementName(unfold.baseObject[1][0])
+        if baseObj is None:
+            baseObj = unfold.baseObject[0]
+        rollShape = baseObj.Shape.transformed(baseObj.Placement.toMatrix().inverse())
+        kfactorFunc = unfold.Proxy.rollKFactorFunction(unfold)
+        fp.Shape = refoldShape(fp.Flat.Shape, rollShape, baseFace, kfactorFunc)
+
+
 ###################################################################################################
 # Gui code
 ###################################################################################################
@@ -1062,8 +1067,8 @@ if SheetMetalTools.isGuiLoaded():
                     "construction line (or its vertical axis) like a contour roll.\n"
                     "Without a sketch, a cylinder or cone is created by size.\n"
                     "Corners of the sketch profile get bends like Make Wall.\n"
-                    "Select one of the faces at the seam gap and use Unfold\n"
-                    "to get the K-factor based flat blank.",
+                    "Select the inside or outside face of a cylindrical or conical\n"
+                    "part and use Unfold to get its K-factor based flat blank.",
                 ),
             }
 
@@ -1095,3 +1100,53 @@ if SheetMetalTools.isGuiLoaded():
             return FreeCAD.ActiveDocument is not None
 
     Gui.addCommand("SheetMetal_Roll", SMRollCommandClass())
+
+    class SMRefoldViewProvider(SheetMetalTools.SMViewProvider):
+        def getIcon(self):
+            return os.path.join(icons_path, "SheetMetal_Refold.svg")
+
+        def claimChildren(self):
+            flat = getattr(self.Object, "Flat", None)
+            return [flat] if flat is not None else []
+
+        def setEdit(self, vobj, mode):
+            return False
+
+    class SMRefoldCommandClass:
+        """Roll an edited flat pattern back onto its rolled sheet."""
+
+        def GetResources(self):
+            return {
+                "Pixmap": os.path.join(icons_path, "SheetMetal_Refold.svg"),
+                "MenuText": translate("SheetMetal", "Refold"),
+                "ToolTip": translate(
+                    "SheetMetal",
+                    "Roll an unfolded rolled sheet back.\n"
+                    "1. Unfold the inside or outside face of a rolled sheet.\n"
+                    "2. Add holes or cutouts to the flat (or keep it as it is).\n"
+                    "3. Select the flat and use Refold.",
+                ),
+            }
+
+        def Activated(self):
+            flat = Gui.Selection.getSelection()[0]
+            unfold = findObjectOfClass(flat, "SMUnfold")
+            if unfold is None:
+                SheetMetalTools.smWarnDialog(translate(
+                    "SheetMetal", "Select an Unfold of a rolled sheet, or a feature made on it."))
+                return
+            doc = FreeCAD.ActiveDocument
+            doc.openTransaction("Refold")
+            obj = doc.addObject("Part::FeaturePython", "Refold")
+            SMRefold(obj, flat, unfold)
+            SMRefoldViewProvider(obj.ViewObject)
+            doc.recompute()
+            if obj.isValid():
+                flat.ViewObject.Visibility = False
+            doc.commitTransaction()
+
+        def IsActive(self):
+            sel = Gui.Selection.getSelection()
+            return len(sel) == 1 and findObjectOfClass(sel[0], "SMUnfold") is not None
+
+    Gui.addCommand("SheetMetal_Refold", SMRefoldCommandClass())

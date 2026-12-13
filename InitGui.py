@@ -96,6 +96,7 @@ class SMWorkbench(Workbench):
             "SheetMetal_AddCutout",
             "SheetMetal_Forming",
             "SheetMetal_Roll",
+            "SheetMetal_Refold",
             ]
 
         if engineering_mode_enabled():
