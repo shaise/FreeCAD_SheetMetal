@@ -412,6 +412,31 @@ class TestRollBends(unittest.TestCase):
         self.assertEqual(len(back.Solids), 1)
         self.assertGreater(shape.Volume - back.Volume, 1.0)
 
+    def test_holes_of_a_strip_are_unfolded(self):
+        """Holes and notches of a rolled profile show in its strip."""
+        roll = self.makeRoll([((50, 0), (50, 60)), ((50, 60), (60, 60)), ((60, 60), (60, 70))])
+        k = constantK(0.5)
+        shape = roll.Shape
+        name = rollFaces(shape)[0]
+        strip = SheetMetalRoll.rollStrip(roll, shape, name, k)
+        solid, _flat, _t, _bends = SheetMetalRoll.unrollPart(roll, shape, name, k)
+        toShape = strip.toShape()
+        normal = toShape.submatrix(3).multVec(Vector(0, 0, 1)).normalize()
+        bend = next(b for b in strip.bands if b["kind"] == "A")
+        hole = Part.makeCylinder(3.0, 40.0, toShape.multVec(Vector(-20.0, bend["y0"], 0.0))
+                                 - normal * 20.0, normal)
+        notch = Part.makeBox(10.0, 8.0, 40.0, Vector(10.0, -2.0, -20.0))
+        notch = notch.transformGeometry(toShape)
+        edited = solid.cut([hole, notch]).removeSplitter()
+        back = SheetMetalRoll.refoldPart(roll, edited, shape, name, k)
+        again, flat, _t, _bends = SheetMetalRoll.unrollPart(roll, back, name, k)
+        self.assertTrue(again.isValid())
+        self.assertAlmostEqual(again.Volume, edited.Volume, delta=edited.Volume * 1e-4)
+        self.assertAlmostEqual(again.common(edited).Volume, edited.Volume,
+                               delta=edited.Volume * 1e-4)
+        self.assertAlmostEqual(flat.Area, edited.Volume / strip.thickness,
+                               delta=flat.Area * 1e-4)
+
     def test_gap_or_angle_defines_the_roll(self):
         roll = self.makeRoll([((50, 0), (50, 60))], thickness=2.0, gap=3.0)
         neutral = 50.0 + 0.4 * 2.0

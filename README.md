@@ -100,13 +100,14 @@ In engineering mode, such "non-visually-inspectable" values are not assigned wit
 * The roll is defined either by its seam gap or by its rolled angle; the other value is computed and shown read-only.
 
 To get the flat blank, select the inside or outside face of a cylindrical or conical part and use Unfold. The blank is computed on the neutral surface with the K-factor of the Unfold (rectangle for cylinders, annular sector for cones).
-A profile with bends unfolds to a single strip: its straight parts plus the bend allowance of every bend, with bend lines in the unfold sketch. The strip length is the rolled angle at the neutral radius of the selected face (`UnrollReference` = *Selected face*) or of the centroid of the profile; parts at other radii are stretched or shrunk when rolled, as in the real process. Selecting a seam face (a face at the gap) unrolls the strip from that seam, using the centroid radius. Refold rolls every part back onto its own surface.
+A profile with bends unfolds to a single strip: its straight parts plus the bend allowance of every bend, with bend lines in the unfold sketch. The strip length is the rolled angle at the neutral radius of the selected face (`UnrollReference` = *Selected face*) or of the centroid of the profile; parts at other radii are stretched or shrunk when rolled, as in the real process. Selecting a seam face (a face at the gap) unrolls the strip from that seam, using the centroid radius. Refold rolls every part back onto its own surface, and holes and cutouts of the rolled part show in its strip.
 
 ### Unfold and Refold features in a Body
-When the unfolded face belongs to the tip of a PartDesign Body, Unfold keeps making its separate flat object and also adds an *Unfold feature* to the Body. The flat can then be edited with PartDesign or SheetMetal tools (holes, pockets, extruded cutouts, walls...), and `SheetMetal_Refold` folds it back:
+When the unfolded face belongs to the tip of a PartDesign Body, the Unfold task panel offers *Add Unfold feature in the Body* (off by default, the last choice is remembered). Unfold always makes its separate flat object; with the option it also adds an *Unfold feature* to the Body. The flat can then be edited with PartDesign or SheetMetal tools (holes, pockets, extruded cutouts, walls...), and `SheetMetal_Refold` folds it back:
 * planar faces go back with the inverse of the unfold transformation,
 * bend strips (and rolled sheets) are wrapped back with the same bend allowance, so holes across bends are bent with the sheet,
 * material added outside the original flat follows the face or edge it is attached to.
+* faces are split as in the folded part, so tools such as Make Wall work on the refolded part as on the original.
 
 Refold also works outside a Body, on a separate Unfold object or a feature made on it.
 

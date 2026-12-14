@@ -195,7 +195,9 @@ def refold(flatShape, bentShape, faceName, bac):
         result = pieces[0].fuse(pieces[1:], 1e-6)
     result = result.removeSplitter()
     if len(result.Solids) == 1:
-        return result.Solids[0]
+        import SheetMetalRoll
+
+        return SheetMetalRoll.restoreSplitEdges(result.Solids[0], shp)
     return result
 
 

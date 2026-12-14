@@ -425,8 +425,13 @@ class SMUnfold:
             return None
         return SheetMetalBendCuts.normalize_profile_sketch(sketch)
 
-    def newUnfolder(self, obj, baseObject, baseFace):
-        """Use new unfolder system."""
+    def newUnfolder(self, obj, baseObject, baseFace, flat=None):
+        """Use new unfolder system.
+
+        ``flat``, when given, is an edited copy of the flat lying where
+        the unfolded shape is: it is shown instead, with its holes and
+        outline in the sketches.
+        """
         FreeCAD.Console.PrintMessage("Using V2 unfolding system\n")
         if obj.MaterialSheet in ["_manual", "_none"]:
             bac = BendAllowanceCalculator.from_single_value(obj.KFactor, obj.KFactorStandard)
@@ -450,6 +455,8 @@ class SMUnfold:
         sel_face, unfolded_shape, bend_lines, root_normal, bend_infodata = SheetMetalNewUnfolder.getUnfold(
             bac, baseObject, baseFace
         )
+        if flat is not None and unfolded_shape is not None:
+            unfolded_shape = flat
 
         sketches = []
         if obj.GenerateSketch and unfolded_shape is not None:
@@ -689,8 +696,14 @@ class SMUnfold:
             # Keep the current flat until Unfold Update is used.
             SheetMetalTools.smAddToRecompute(fp)
             return
-        baseObj, baseFace = SheetMetalRoll.unfoldBase(fp)
-        if SheetMetalRoll.isRollPart(baseObj, baseObj.Shape, baseFace):
+        v2 = NewUnfolderAvailable and not SheetMetalTools.use_old_unfolder()
+        baseObj, baseFace = SheetMetalRoll.unfoldBase(fp, allowFlat=v2)
+        if isinstance(baseObj, SheetMetalRoll._FlatAtTip):
+            # The flat worked on in the Body: unfold the folded part for
+            # the bend lines, and show the edited flat.
+            shape, sketches = self.newUnfolder(fp, baseObj.Base, baseObj.BaseFace,
+                                               flat=baseObj.Flat)
+        elif SheetMetalRoll.isRollPart(baseObj, baseObj.Shape, baseFace):
             # Rolled sheets have no flat root face: unroll the selected
             # cylindrical or conical face instead.
             shape, sketches = self.rollUnfolder(fp, baseObj, baseFace)
@@ -762,6 +775,10 @@ if SheetMetalTools.isGuiLoaded():
     class SMUnfoldTaskPanel:
         """Task Panel for the unfold function."""
 
+        # (new Unfold object, selected object, face) while the command
+        # creates the panel of a new Unfold.
+        bodyFeatureFor = None
+
         def __init__(self, obj):
             QtCore.QDir.addSearchPath("Icons", SheetMetalTools.icons_path)
             self.obj = obj
@@ -771,6 +788,36 @@ if SheetMetalTools.isGuiLoaded():
             obj.Proxy.addVerifyProperties(obj)
 
             self.setupUi(obj)
+            self.setupBodyFeature()
+
+        def setupBodyFeature(self):
+            """Check box for the Unfold feature in the Body (new Unfolds
+            of the tip of a Body only)."""
+            self.bodyFeatureFrom = None
+            self.chkBodyFeature = None
+            pending = SMUnfoldTaskPanel.bodyFeatureFor
+            if pending is None or pending[0] is not self.obj:
+                return
+            _obj, selobj, subName = pending
+            if not SheetMetalRoll.canAddUnfoldFeature(selobj, subName):
+                return
+            self.bodyFeatureFrom = (selobj, subName)
+            self.chkBodyFeature = QtGui.QCheckBox(
+                translate("SheetMetal", "Add Unfold feature in the Body"))
+            self.chkBodyFeature.setToolTip(translate("SheetMetal",
+                "Also unfold the part inside its Body, to work on the flat with\n"
+                "PartDesign and sheet metal tools and Refold it afterwards"))
+            self.chkBodyFeature.setChecked(
+                SheetMetalTools.params.GetBool("defaultBodyUnfoldFeature", False))
+            self.form.layout().insertWidget(1, self.chkBodyFeature)
+
+        def addBodyFeature(self):
+            if self.chkBodyFeature is None:
+                return
+            checked = self.chkBodyFeature.isChecked()
+            SheetMetalTools.params.SetBool("defaultBodyUnfoldFeature", checked)
+            if checked and not getattr(self.obj, "BodyUnfoldFeature", ""):
+                SheetMetalRoll.addUnfoldFeature(self.obj, *self.bodyFeatureFrom)
 
         def _boolToState(self, bool):
             return QtCore.Qt.Checked if bool else QtCore.Qt.Unchecked
@@ -950,8 +997,9 @@ if SheetMetalTools.isGuiLoaded():
                 return False
             if not self.checkBendCutsValid():
                 return False
-            # The Unfold feature in the Body of a rolled sheet follows the
-            # K-factor settings chosen here.
+            self.addBodyFeature()
+            # The Unfold feature in the Body follows the K-factor settings
+            # chosen here.
             feature = self.obj.Document.getObject(getattr(self.obj, "BodyUnfoldFeature", ""))
             if feature is not None:
                 SheetMetalRoll.copyUnfoldSettings(self.obj, feature)
@@ -1149,10 +1197,13 @@ if SheetMetalTools.isGuiLoaded():
             newObj.Label = label
             SMUnfold(newObj, selobj, sel.SubElementNames)
             SMUnfoldViewProvider(newObj.ViewObject)
-            # A rolled sheet in a Body also gets an Unfold feature at the
-            # tip, to work on the flat and Refold it inside the Body.
-            SheetMetalRoll.addUnfoldFeature(newObj, selobj, sel.SubElementNames[0])
-            SheetMetalTools.smAddNewObject(selobj, newObj, activeBody, SMUnfoldTaskPanel)
+            # The task panel offers an Unfold feature at the tip of the
+            # Body too, to work on the flat and Refold it inside the Body.
+            SMUnfoldTaskPanel.bodyFeatureFor = (newObj, selobj, sel.SubElementNames[0])
+            try:
+                SheetMetalTools.smAddNewObject(selobj, newObj, activeBody, SMUnfoldTaskPanel)
+            finally:
+                SMUnfoldTaskPanel.bodyFeatureFor = None
 
         def IsActive(self):
             if (len(Gui.Selection.getSelection()) != 1

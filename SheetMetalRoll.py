@@ -732,7 +732,7 @@ def matchFace(face, shape):
     return best
 
 
-def unfoldBase(unfold):
+def unfoldBase(unfold, allowFlat=False):
     """Object and face an Unfold works on.
 
     The Unfold links the face of the feature that was selected.  With
@@ -741,6 +741,10 @@ def unfoldBase(unfold):
     holds the folded part.  While the tip of the Body is a flat that was
     worked on after an Unfold feature, the flat is refolded the way a
     Refold feature would do it, so the changes made on the flat show too.
+
+    With ``allowFlat``, when that flat is still flat and was unfolded the
+    same way, a _FlatAtTip is returned instead: the folded feature and
+    the flat itself, which is much faster than refolding it.
     """
     baseObj, baseFace = SheetMetalTools.smGetSubElementName(unfold.baseObject[1][0])
     if baseObj is None:
@@ -766,6 +770,8 @@ def unfoldBase(unfold):
     if (unfoldFeature is None or tip is unfoldFeature
             or unfoldFeature.BaseFeature is not latest):
         return latest, name
+    if allowFlat and _sameFlat(unfold, unfoldFeature, latest, name, tip):
+        return _FlatAtTip(latest, name, tip), name
     try:
         refolded = _RefoldedFlat(unfoldFeature, tip)
     except Exception as e:  # noqa: BLE001 (any modelling failure)
@@ -777,6 +783,36 @@ def unfoldBase(unfold):
     if refoldedName is None:
         return latest, name
     return refolded, refoldedName
+
+
+def _sameFlat(unfold, unfoldFeature, latest, name, tip):
+    """True when ``tip`` is a flat sheet lying where the Unfold object
+    puts the flat of ``latest`` (same face and settings)."""
+    if unfoldFeature.FaceName != name or isRollPart(latest, latest.Shape, name):
+        return False
+    if any(getattr(unfold, p, None) != getattr(unfoldFeature, p, None)
+           for p in unfold_feature_settings):
+        return False
+    face = latest.Shape.getElement(name)
+    if face.Surface.TypeId != "Part::GeomPlane":
+        return False
+    normal = face.Surface.Axis
+    flat, edited = unfoldFeature.Shape, tip.Shape
+    if len(edited.Solids) != 1:
+        return False
+    levels = [v.Point.dot(normal) for v in flat.Vertexes]
+    lo, hi = min(levels) - 1e-6, max(levels) + 1e-6
+    return all(lo <= v.Point.dot(normal) <= hi for v in edited.Vertexes)
+
+
+class _FlatAtTip:
+    """The folded feature an Unfold object unfolds and the edited flat
+    at the tip of the Body, which replaces the unfolded shape."""
+
+    def __init__(self, base, baseFace, tip):
+        self.Base, self.BaseFace = base, baseFace
+        self.Flat = tip.Shape.transformed(base.Placement.toMatrix().inverse())
+        self.Label = tip.Label
 
 
 class _RefoldedFlat:
@@ -793,6 +829,73 @@ class _RefoldedFlat:
         self.BaseFeature = unfoldFeature.BaseFeature
         self.Shape = refoldBodyFlat(unfoldFeature, _bodyShape(tip))
         self.Placement = self.Shape.Placement
+
+
+def restoreSplitEdges(result, original, tol=1e-6):
+    """Split the faces of a refolded ``result`` along the edges of the
+    folded ``original`` they lost.
+
+    Fusing the refolded pieces merges faces that lie in one plane, such
+    as the sides of a flange, its bend and the base.  Sheet metal tools
+    (Make Wall with the material inside, reliefs...) work on single
+    faces, so the faces are split again as in the original part.
+    """
+    if len(result.Solids) != 1:
+        return result
+    known = [(e.CenterOfMass, e.Length) for e in result.Edges]
+    boundary = result.Edges
+    missing = []
+    for edge in original.Edges:
+        mid, length = edge.CenterOfMass, edge.Length
+        if any((m - mid).Length < tol and abs(l - length) < tol for m, l in known):
+            continue
+        # The whole edge must lie on a face of the result, from boundary
+        # to boundary, so that it splits the face in two.
+        ends = [Part.Vertex(v.Point) for v in edge.Vertexes]
+        if len(ends) != 2 or result.distToShape(Part.Vertex(mid))[0] > tol:
+            continue
+        if not all(min(b.distToShape(v)[0] for b in boundary) < tol for v in ends):
+            continue
+        missing.append(edge)
+    if not missing:
+        return result
+    try:
+        pieces, _map = result.generalFuse(missing, tol)
+    except Part.OCCError:
+        return result
+    solids = pieces.Solids
+    if len(solids) != 1 or not solids[0].isValid() \
+            or abs(solids[0].Volume - result.Volume) > 1e-6 * max(result.Volume, 1.0):
+        return result
+    return solids[0]
+
+
+def forwardSolids(shape):
+    """``shape`` with its solids in forward orientation.
+
+    Booleans of a solid whose orientation is reversed (material outside
+    its faces) keep the wrong side: tools applied after a Refold, such as
+    Make Bend, would remove nearly all of the part.
+    """
+    solids = shape.Solids
+    if not any(s.Orientation == "Reversed" for s in solids):
+        return shape
+    fixed = []
+    for solid in solids:
+        if solid.Orientation == "Reversed":
+            shells = []
+            for shell in solid.Shells:
+                shell = Part.Shell(shell.Faces)
+                shells.append(shell)
+            rebuilt = Part.Solid(shells[0])
+            if rebuilt.Volume < 0:
+                shells[0].reverse()
+                rebuilt = Part.Solid(shells[0])
+            if len(shells) > 1 or not rebuilt.isValid():
+                rebuilt = solid  # Keep it as it is (voids are not rebuilt).
+            solid = rebuilt
+        fixed.append(solid)
+    return fixed[0] if len(fixed) == 1 else Part.makeCompound(fixed)
 
 
 def refoldBodyFlat(unfoldFeature, flat):
@@ -1308,6 +1411,139 @@ class RollStrip:
                           (180.0 - math.degrees(b["angle"])) * sign))
         return solid, origin, bends
 
+    def stripPoint(self, band, q):
+        """Strip (x, y) of the point ``q`` (roll coordinates) of ``band``."""
+        mapping = self.mapping(band)
+        u, v = mapping.offsetSurface(0.0).parameter(q)
+        x = (u - self.phi0) * self.refRadius / (self.uSign * self.xdir)
+        if band["kind"] == "L":
+            y = band["y0"] + v
+        else:
+            y = band["y0"] + (v - band["a0"]) * band["rho"]
+        return x, y
+
+    def _neutralFace(self, band, angles=None):
+        """Neutral surface of ``band``; only between ``angles`` (around
+        the axis, radians) when given."""
+        sweep = math.radians(self.geo.sweep)
+        lo, hi = sorted((self.phi0, self.phi0 + self.uSign * self.xdir * sweep))
+        if self.place == "middle":
+            lo, hi = self.phi0 - sweep / 2.0, self.phi0 + sweep / 2.0
+        if angles is not None:
+            # Angles of the surface parameter, around the middle of the strip.
+            mid = (lo + hi) / 2.0
+            a0, a1 = (mid + math.remainder(self.uSign * a - mid, 2.0 * math.pi)
+                      for a in angles)
+            lo, hi = max(lo, min(a0, a1)), min(hi, max(a0, a1))
+            if hi <= lo:
+                return None
+        if band["kind"] == "L":
+            v0, v1 = 0.0, band["y1"] - band["y0"]
+        else:
+            v0 = band["a0"]
+            v1 = v0 + (band["y1"] - band["y0"]) / band["rho"]
+        return self.mapping(band).offsetSurface(0.0).toShape(lo, hi, v0, v1)
+
+    def _changedAngles(self, local, ideal):
+        """Angle range (radians, roll coordinates, or None) and bounding
+        box of the faces of ``local`` that are not faces of the ideal roll."""
+        surfaces = [f.Surface for f in ideal.Faces]
+        angles, box = [], None
+        for face in local.Faces:
+            umin, umax, vmin, vmax = face.ParameterRange
+            p = face.valueAt((umin + umax) / 2.0, (vmin + vmax) / 2.0)
+            onIdeal = False
+            for surface in surfaces:
+                try:
+                    u, v = surface.parameter(p)
+                except Exception:  # noqa: BLE001 (projection failure)
+                    continue
+                if surface.value(u, v).distanceToPoint(p) < 1e-6:
+                    onIdeal = True
+                    break
+            if not onIdeal:
+                box = face.BoundBox if box is None else box.united(face.BoundBox)
+                for q in face.OuterWire.discretize(24):
+                    if math.hypot(q.x, q.y) > 1e-9:
+                        angles.append(math.atan2(q.y, q.x))
+        if not angles:
+            return None, box
+        # Smallest arc holding all the angles.
+        angles.sort()
+        gaps = [(angles[(i + 1) % len(angles)] - a) % (2.0 * math.pi)
+                for i, a in enumerate(angles)]
+        i = max(range(len(gaps)), key=lambda j: gaps[j])
+        start = angles[(i + 1) % len(angles)]
+        span = 2.0 * math.pi - gaps[i]
+        margin = math.radians(1.0)
+        return (start - margin, start + span + margin), box
+
+    def _flatEdge(self, band, edge):
+        """Edge ``edge`` of the neutral surface of ``band`` laid on the
+        strip (z = 0)."""
+        n = max(8, int(edge.Length / 0.5))
+        points = []
+        period = 2.0 * math.pi * self.refRadius
+        for q in edge.discretize(n):
+            x, y = self.stripPoint(band, q)
+            # The strip spans less than a turn: take the turn around its middle.
+            x += round((self.x0 + self.length / 2.0 - x) / period) * period
+            points.append(Vector(x, y, 0.0))
+        a, b = points[0], points[-1]
+        d = b - a
+        line = d.Length > 1e-9 and all(
+            (p - a).cross(d).Length / d.Length < 1e-6 for p in points[1:-1])
+        if line:
+            return Part.makeLine(a, b)
+        curve = Part.BSplineCurve()
+        curve.interpolate(points)
+        return curve.toShape()
+
+    def removedMaterial(self, shape):
+        """Faces on the strip (z = 0, strip coordinates) of the material
+        taken away from the rolled sheet in ``shape``, e.g. holes and
+        cutouts made after it was rolled or on its flat."""
+        ideal = self.geo.solid()
+        tol = 1e-6 * max(ideal.Volume, 1.0)
+        if abs(ideal.Volume - shape.Volume) < tol and len(ideal.Faces) == len(shape.Faces):
+            return []
+        toLocal = self.geo.localToShape().inverse()
+        local = shape.transformed(toLocal)
+        # Only the part of the strip around the changed faces is looked at.
+        angles, box = self._changedAngles(local, ideal.transformed(toLocal))
+        if angles is not None and angles[1] - angles[0] >= 2.0 * math.pi - 1e-9:
+            angles = None
+        if box is not None:
+            box.enlarge(self.thickness)
+        faces = []
+        for band in self.bands:
+            neutral = self._neutralFace(band, angles)
+            if neutral is None or (box is not None and not box.intersect(neutral.BoundBox)):
+                continue
+            section = local.common(neutral)
+            if abs(section.Area - neutral.Area) < 1e-6 * max(neutral.Area, 1.0):
+                continue
+            kept = []
+            for face in section.Faces:
+                wires = []
+                for wire in face.Wires:
+                    edges = [self._flatEdge(band, edge) for edge in wire.OrderedEdges]
+                    try:
+                        wires.append(Part.Wire(Part.__sortEdges__(edges)))
+                    except Part.OCCError:
+                        continue
+                if wires:
+                    kept.extend(Part.makeFace(wires, "Part::FaceMakerBullseye").Faces)
+            # The strip area of ``neutral``, less what is left of it.
+            edges = [self._flatEdge(band, edge) for edge in neutral.OuterWire.OrderedEdges]
+            rect = Part.Face(Part.Wire(Part.__sortEdges__(edges)))
+            cut = rect.cut(kept) if kept else rect
+            faces.extend(f for f in cut.Faces if f.Area > 1e-9)
+        if not faces and shape.Volume > ideal.Volume + tol:
+            FreeCAD.Console.PrintWarning(
+                "Material added to the rolled sheet is not in its flat strip\n")
+        return faces
+
     def refold(self, flatShape):
         """Roll the (edited) strip ``flatShape`` back, band by band."""
         t = self.thickness
@@ -1381,6 +1617,28 @@ def unrollPart(obj, shape, faceName, kfactorFunc):
     strip = rollStrip(obj, shape, faceName, kfactorFunc)
     if strip is not None:
         solid, face, bends = strip.flat()
+        try:
+            cutouts = strip.removedMaterial(shape)
+        except Part.OCCError as e:
+            FreeCAD.Console.PrintWarning(
+                f"The cutouts of the rolled sheet could not be laid flat: {e}\n")
+            cutouts = []
+        if cutouts:
+            # The strip is made from the roll's parameters: cut the holes
+            # and cutouts of the actual part out of it.
+            t = strip.thickness
+            prism = Part.makeCompound(cutouts).extrude(Vector(0, 0, 8.0 * t))
+            prism.translate(Vector(0, 0, -4.0 * t))
+            solid = solid.cut(prism.transformed(strip.toShape())).removeSplitter()
+            solid = solid.Solids[0] if len(solid.Solids) == 1 else solid
+            if strip.flipY:
+                flipped = Matrix()
+                flipped.scale(1.0, -1.0, 1.0)
+                flipped.move(Vector(0, strip.width, 0))
+                prism = prism.transformGeometry(flipped)
+            prism.translate(Vector(-strip.x0, 0, 0))
+            face = face.cut(prism)
+            face = face.Faces[0] if len(face.Faces) == 1 else face
         return solid, face, strip.thickness, bends
     faceName = _rollFaceFor(shape, faceName) if isRolledSheet(obj) else faceName
     solid, face, thickness = unrollShape(shape, faceName, kfactorFunc)
@@ -1390,9 +1648,11 @@ def unrollPart(obj, shape, faceName, kfactorFunc):
 def refoldPart(obj, flatShape, shape, faceName, kfactorFunc):
     strip = rollStrip(obj, shape, faceName, kfactorFunc)
     if strip is not None:
-        return strip.refold(flatShape)
-    faceName = _rollFaceFor(shape, faceName) if isRolledSheet(obj) else faceName
-    return refoldShape(flatShape, shape, faceName, kfactorFunc)
+        result = strip.refold(flatShape)
+    else:
+        faceName = _rollFaceFor(shape, faceName) if isRolledSheet(obj) else faceName
+        result = refoldShape(flatShape, shape, faceName, kfactorFunc)
+    return restoreSplitEdges(result, shape)
 
 
 ###################################################################################################
@@ -1545,12 +1805,14 @@ class SMRefold:
         rollShape = baseObj.Shape.transformed(baseObj.Placement.toMatrix().inverse())
         if isRollPart(baseObj, rollShape, baseFace):
             kfactorFunc = unfold.Proxy.rollKFactorFunction(unfold)
-            fp.Shape = refoldPart(baseObj, fp.Flat.Shape, rollShape, baseFace, kfactorFunc)
+            fp.Shape = forwardSolids(
+                refoldPart(baseObj, fp.Flat.Shape, rollShape, baseFace, kfactorFunc))
         else:
             import SheetMetalRefold
 
             bac = SheetMetalRefold.bendAllowance(unfold, rollShape, baseFace)
-            fp.Shape = SheetMetalRefold.refold(fp.Flat.Shape, rollShape, baseFace, bac)
+            fp.Shape = forwardSolids(
+                SheetMetalRefold.refold(fp.Flat.Shape, rollShape, baseFace, bac))
 
 
 def isRollPart(obj, shape, faceName):
@@ -1669,7 +1931,7 @@ class SMUnfoldFeature:
 
             bac = SheetMetalRefold.bendAllowance(fp, shape, fp.FaceName)
             solid = SheetMetalRefold.unfoldInPlace(shape, fp.FaceName, bac)
-        fp.Shape = solid
+        fp.Shape = forwardSolids(solid)
 
 
 def copyUnfoldSettings(source, target):
@@ -1703,7 +1965,7 @@ class SMRefoldFeature:
         uf = fp.UnfoldFeature
         if fp.BaseFeature is None or uf is None or uf.BaseFeature is None:
             raise RollException("The refold feature needs an unfold feature before it")
-        fp.Shape = refoldBodyFlat(uf, _bodyShape(fp.BaseFeature))
+        fp.Shape = forwardSolids(refoldBodyFlat(uf, _bodyShape(fp.BaseFeature)))
 
 
 ###################################################################################################
@@ -1941,6 +2203,20 @@ if SheetMetalTools.isGuiLoaded():
 
     Gui.addCommand("SheetMetal_Refold", SMRefoldCommandClass())
 
+    def canAddUnfoldFeature(selobj, subName):
+        """True when an Unfold feature can be added for the face
+        ``subName`` of ``selobj``: selobj is the tip of its Body."""
+        body = SheetMetalTools.smGetParentBody(selobj)
+        if body is None or body.Tip is not selobj:
+            return False
+        _obj, faceName = SheetMetalTools.smGetSubElementName(subName)
+        if not isRollPart(selobj, selobj.Shape, faceName):
+            try:
+                import SheetMetalNewUnfolder  # noqa: F401 (needs networkx)
+            except ImportError:
+                return False
+        return True
+
     def addUnfoldFeature(unfold, selobj, subName):
         """Add an Unfold feature at the tip of selobj's Body (when selobj
         is that tip). Returns the feature or None.
@@ -1948,15 +2224,10 @@ if SheetMetalTools.isGuiLoaded():
         The Unfold object (outside the Body) remembers the feature by
         name only: a link would make the Body depend on itself.
         """
+        if not canAddUnfoldFeature(selobj, subName):
+            return None
         body = SheetMetalTools.smGetParentBody(selobj)
         _obj, faceName = SheetMetalTools.smGetSubElementName(subName)
-        if body is None or body.Tip is not selobj:
-            return None
-        if not isRollPart(selobj, selobj.Shape, faceName):
-            try:
-                import SheetMetalNewUnfolder  # noqa: F401 (needs networkx)
-            except ImportError:
-                return None
         feature = body.newObject("PartDesign::FeaturePython", "UnfoldFeature")
         SMUnfoldFeature(feature, faceName, unfold)
         SMUnfoldFeatureViewProvider(feature.ViewObject)
