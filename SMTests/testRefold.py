@@ -224,6 +224,8 @@ class TestBendRefold(unittest.TestCase):
             unfold.KFactor = 0.5
             doc.recompute()
             self.assertTrue(unfold.FollowBody)
+            # The whole Body is a dependency, not only the selected feature.
+            self.assertIs(unfold.FollowedBody, body)
             self.assertAlmostEqual(unfold.Shape.Volume, wall.Shape.Volume, places=4)
             # A hole in the folded part, after the wall.
             hole = body.newObject("PartDesign::SubtractiveCylinder", "Hole")

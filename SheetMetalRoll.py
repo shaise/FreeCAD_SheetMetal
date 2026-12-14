@@ -1813,7 +1813,7 @@ if SheetMetalTools.isGuiLoaded():
                 "Accel": "R, L",
                 "ToolTip": translate(
                     "SheetMetal",
-                    "Create a rolled sheet.\n"
+                    "Create a rolled sheet in the active Body.\n"
                     "With a sketch selected, its lines are rolled around its first\n"
                     "construction line (or its vertical axis).\n"
                     "Without a sketch, a cylinder or cone is created by size.\n"
@@ -1830,13 +1830,14 @@ if SheetMetalTools.isGuiLoaded():
                 if SheetMetalTools.smIsSketchObject(sel):
                     sketch = sel
                     break
+            activeBody = _activeBody()
+            if activeBody is None:
+                return
+            if sketch is not None and not SheetMetalTools.smIsOperationLegal(activeBody, sketch):
+                return
             doc.openTransaction("Roll")
-            activeBody = Gui.ActiveDocument.ActiveView.getActiveObject("pdbody")
-            if activeBody is not None:
-                obj = doc.addObject("PartDesign::FeaturePython", "Roll")
-                activeBody.addObject(obj)
-            else:
-                obj = doc.addObject("Part::FeaturePython", "Roll")
+            obj = doc.addObject("PartDesign::FeaturePython", "Roll")
+            activeBody.addObject(obj)
             SMRoll(obj)
             SMRollViewProvider(obj.ViewObject)
             if sketch is not None:
@@ -1848,7 +1849,16 @@ if SheetMetalTools.isGuiLoaded():
             Gui.Control.showDialog(dialog)
 
         def IsActive(self):
-            return FreeCAD.ActiveDocument is not None
+            # Like the other sheet metal tools, it works in the active Body.
+            return _activeBody() is not None
+
+    def _activeBody():
+        if FreeCAD.ActiveDocument is None or Gui.ActiveDocument is None:
+            return None
+        view = Gui.ActiveDocument.ActiveView
+        if not hasattr(view, "getActiveObject"):
+            return None
+        return view.getActiveObject("pdbody")
 
     Gui.addCommand("SheetMetal_Roll", SMRollCommandClass())
 

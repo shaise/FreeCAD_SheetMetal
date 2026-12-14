@@ -218,6 +218,23 @@ class SMUnfold:
         obj.Proxy = self
         self.UnfoldSketches = []
 
+    @staticmethod
+    def updateFollowedBody(obj):
+        """Link the Body of the unfolded part, so the unfold depends on
+        all of the Body and not only on the selected feature."""
+        body = None
+        if getattr(obj, "FollowBody", False) and obj.baseObject and obj.baseObject[1]:
+            base, _face = SheetMetalTools.smGetSubElementName(obj.baseObject[1][0])
+            base = base if base is not None else obj.baseObject[0]
+            if base is not None and base.TypeId == "PartDesign::Body":
+                body = base
+            elif base is not None:
+                body = SheetMetalTools.smGetParentBody(base)
+            if body is not None and SheetMetalTools.smGetParentBody(obj) is body:
+                body = None  # An object in the Body cannot depend on it.
+        if obj.FollowedBody is not body:
+            obj.FollowedBody = body
+
     def applyWaveDefaults(self, obj):
         """Scale untouched factory values to thickness when entering Wave."""
         defaults = [("BendCutMaxCut", 3.0, 6.0),
@@ -247,6 +264,15 @@ class SMUnfold:
                 "the selected one show in the flat"),
             True,
         )
+        SheetMetalTools.smAddProperty(obj,
+            "App::PropertyLink",
+            "FollowedBody",
+            translate("SheetMetal",
+                "Body followed with FollowBody: any change in it recomputes the unfold"),
+            None,
+            "Hidden",
+        )
+        self.updateFollowedBody(obj)
         SheetMetalTools.smAddProperty(obj,
             "App::PropertyFloatConstraint",
             "KFactor",
