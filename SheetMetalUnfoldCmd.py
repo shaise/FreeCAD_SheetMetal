@@ -188,6 +188,51 @@ def get_sheet_thickness(baseObject, baseFace):
 # Object class
 ###################################################################################################
 
+# Properties set by the Unfold itself, which do not ask for a new flat.
+_outputProperties = {"Shape", "UnfoldSketches", "Visibility", "Label", "Label2", "Proxy",
+                     "FollowedBody", "Placement", "ExpressionEngine"}
+_ownChanges = set()      # Unfolds whose own settings changed.
+_updatingNow = set()     # Unfolds being updated after a Body change.
+_pendingUpdates = {}     # Document name -> names of Unfolds to update.
+
+
+def _objectKey(obj):
+    doc = getattr(obj, "Document", None)
+    return (doc.Name if doc is not None else "", obj.Name)
+
+
+def _deferUpdate(fp):
+    names = _pendingUpdates.setdefault(fp.Document.Name, set())
+    if not names:
+        from PySide import QtCore
+
+        QtCore.QTimer.singleShot(0, lambda name=fp.Document.Name: _runDeferredUpdates(name))
+    names.add(fp.Name)
+
+
+def _runDeferredUpdates(docName):
+    doc = FreeCAD.listDocuments().get(docName)
+    if doc is None:
+        _pendingUpdates.pop(docName, None)
+        return
+    if getattr(doc, "Recomputing", False):
+        # Try again once the running recompute is over.
+        from PySide import QtCore
+
+        QtCore.QTimer.singleShot(50, lambda: _runDeferredUpdates(docName))
+        return
+    names = _pendingUpdates.pop(docName, set())
+    objs = [doc.getObject(n) for n in names]
+    objs = [o for o in objs if o is not None]
+    for obj in objs:
+        _updatingNow.add(_objectKey(obj))
+        obj.touch()
+    if objs:
+        doc.recompute()
+    for obj in objs:
+        _updatingNow.discard(_objectKey(obj))
+
+
 class SMUnfold:
     """Class object for the unfold command."""
 
@@ -386,6 +431,9 @@ class SMUnfold:
         return None
 
     def onChanged(self, obj, prop):
+        if prop not in _outputProperties:
+            # A setting of the Unfold itself: recompute it right away.
+            _ownChanges.add(_objectKey(obj))
         if prop == "Visibility":
             isVisible = obj.Visibility
             visibleSketches = obj.Proxy.visibleSketches if isVisible else []
@@ -696,6 +744,17 @@ class SMUnfold:
             # Keep the current flat until Unfold Update is used.
             SheetMetalTools.smAddToRecompute(fp)
             return
+        key = _objectKey(fp)
+        ownChange = key in _ownChanges
+        _ownChanges.discard(key)
+        if (FreeCAD.GuiUp and fp.FollowBody and not ownChange and not fp.Shape.isNull()
+                and not SheetMetalTools.smForceRecompute and key not in _updatingNow):
+            # The Body changed: let the Body show its new state first and
+            # update this flat pattern right after (one recompute holds
+            # the screen until all of it is done).
+            _deferUpdate(fp)
+            return
+        _updatingNow.discard(key)
         v2 = NewUnfolderAvailable and not SheetMetalTools.use_old_unfolder()
         baseObj, baseFace = SheetMetalRoll.unfoldBase(fp, allowFlat=v2)
         if isinstance(baseObj, SheetMetalRoll._FlatAtTip):
@@ -813,11 +872,16 @@ if SheetMetalTools.isGuiLoaded():
 
         def addBodyFeature(self):
             if self.chkBodyFeature is None:
-                return
+                return None
             checked = self.chkBodyFeature.isChecked()
             SheetMetalTools.params.SetBool("defaultBodyUnfoldFeature", checked)
             if checked and not getattr(self.obj, "BodyUnfoldFeature", ""):
-                SheetMetalRoll.addUnfoldFeature(self.obj, *self.bodyFeatureFrom)
+                previous = self.bodyFeatureFrom[0]
+                feature = SheetMetalRoll.addUnfoldFeature(self.obj, *self.bodyFeatureFrom)
+                if feature is not None:
+                    SheetMetalRoll.keepShowing(previous, feature)
+                    return previous, feature
+            return None
 
         def _boolToState(self, bool):
             return QtCore.Qt.Checked if bool else QtCore.Qt.Unchecked
@@ -997,13 +1061,15 @@ if SheetMetalTools.isGuiLoaded():
                 return False
             if not self.checkBendCutsValid():
                 return False
-            self.addBodyFeature()
+            added = self.addBodyFeature()
             # The Unfold feature in the Body follows the K-factor settings
             # chosen here.
             feature = self.obj.Document.getObject(getattr(self.obj, "BodyUnfoldFeature", ""))
             if feature is not None:
                 SheetMetalRoll.copyUnfoldSettings(self.obj, feature)
             self.recomputeObject(True)
+            if added is not None:
+                SheetMetalRoll.showResult(*added)
             self.obj.ViewObject.Transparency = self.obj.Proxy.UnfoldTransparency
             SheetMetalTools.taskSaveDefaults(self.obj, smUnfoldDefaultVars)
             SheetMetalTools.taskSaveDefaults(self.obj.Proxy, smUnfoldNonSavedDefaultVars)

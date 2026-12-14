@@ -2155,7 +2155,7 @@ if SheetMetalTools.isGuiLoaded():
                 "ToolTip": translate(
                     "SheetMetal",
                     "Fold an unfolded part back.\n"
-                    "1. Unfold the part (in a Body, this also adds an Unfold feature).\n"
+                    "1. Unfold the part (in a Body, it can also add an Unfold feature).\n"
                     "2. Add holes, cutouts or tabs to the flat.\n"
                     "3. Select the flat (or the Body tip) and use Refold.",
                 ),
@@ -2175,7 +2175,9 @@ if SheetMetalTools.isGuiLoaded():
                 obj = body.newObject("PartDesign::FeaturePython", "Refold")
                 SMRefoldFeature(obj, unfoldFeature)
                 SMRefoldViewProvider(obj.ViewObject)
+                keepShowing(flat, obj)
                 doc.recompute()
+                showResult(flat, obj)
                 doc.commitTransaction()
                 return
             unfold = findObjectOfClass(flat, "SMUnfold")
@@ -2202,6 +2204,20 @@ if SheetMetalTools.isGuiLoaded():
                     and findObjectOfClass(sel[0], "SMUnfold") is not None))
 
     Gui.addCommand("SheetMetal_Refold", SMRefoldCommandClass())
+
+    def keepShowing(previous, feature):
+        """Keep showing the ``previous`` tip of the Body while the new
+        ``feature`` is computed, so the part does not disappear."""
+        previous.ViewObject.Visibility = True
+        feature.ViewObject.Visibility = False
+
+    def showResult(previous, feature):
+        """Show ``feature`` in place of ``previous`` once it is computed."""
+        if feature.Shape.isNull() or "Invalid" in feature.State:
+            feature.ViewObject.Visibility = True
+            return
+        feature.ViewObject.Visibility = True
+        previous.ViewObject.Visibility = False
 
     def canAddUnfoldFeature(selobj, subName):
         """True when an Unfold feature can be added for the face
