@@ -845,6 +845,19 @@ if isGuiLoaded():
                 importSVG.export(sketches, filePath)
 
 
+    def smRecomputeShowingBase(baseObj, newObj):
+        """Recompute the document for the new feature ``newObj`` made on
+        ``baseObj``, then show it in place of baseObj.
+
+        baseObj stays on the screen while newObj is computed, so the part
+        does not disappear meanwhile.
+        """
+        baseObj.ViewObject.Visibility = True
+        newObj.ViewObject.Visibility = False
+        FreeCAD.ActiveDocument.recompute()
+        newObj.ViewObject.Visibility = True
+        baseObj.ViewObject.Visibility = False
+
     def smAddNewObject(baseObj, newObj, activeBody, taskPanel=None):
         if activeBody is not None:
             activeBody.addObject(newObj)
@@ -852,8 +865,7 @@ if isGuiLoaded():
         SetViewConfig(newObj, viewConf)
         Gui.Selection.clearSelection()
         #newObj.baseObject[0].ViewObject.Visibility = False
-        baseObj.ViewObject.Visibility = False
-        FreeCAD.ActiveDocument.recompute()
+        smRecomputeShowingBase(baseObj, newObj)
         if taskPanel is not None:
             dialog = taskPanel(newObj)
             updateTaskTitleIcon(dialog)
