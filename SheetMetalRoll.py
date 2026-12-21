@@ -2243,6 +2243,10 @@ if SheetMetalTools.isGuiLoaded():
                 if headerItem is not None:
                     headerItem.setToolTip(tip)
             table.itemSelectionChanged.connect(self.rowSelected)
+            self.zoomCheck = table.parent().findChild(QtGui.QCheckBox, "zoomToBend")
+            if self.zoomCheck is not None:
+                self.zoomCheck.setChecked(SheetMetalTools.params.GetBool("rollZoomToBend", True))
+                self.zoomCheck.toggled.connect(self.zoomChanged)
             table.itemChanged.connect(self.itemChanged)
             Gui.Selection.addObserver(self)
             self.refresh()
@@ -2310,6 +2314,87 @@ if SheetMetalTools.isGuiLoaded():
             for name in self.faces.get(n, []):
                 Gui.Selection.addSelection(self.obj, name)
             self.busy = False
+            if self.zoomCheck is None or self.zoomCheck.isChecked():
+                self.focusBend(n)
+
+        def zoomChanged(self, checked):
+            SheetMetalTools.params.SetBool("rollZoomToBend", checked)
+            if checked and self.currentNumber() is not None:
+                self.focusBend(self.currentNumber())
+
+        def bendView(self, n):
+            """(point, size): the part of bend ``n`` nearest to the viewer
+            and the size of the region to show around it."""
+            names = self.faces.get(n)
+            geo = self.geometry()
+            if not names or geo is None or Gui.ActiveDocument is None:
+                return None
+            view = Gui.ActiveDocument.ActiveView
+            if not hasattr(view, "getViewDirection"):
+                return None
+            toGlobal = self.obj.getGlobalPlacement().multiply(self.obj.Placement.inverse())
+            direction = view.getViewDirection()
+            best = None
+            for name in names:
+                face = self.obj.Shape.getElement(name).transformed(toGlobal.toMatrix())
+                umin, umax, vmin, vmax = face.ParameterRange
+                for i in range(73):
+                    for j in range(1, 8):
+                        p = face.valueAt(umin + (umax - umin) * i / 72.0,
+                                         vmin + (vmax - vmin) * j / 8.0)
+                        depth = p.dot(direction)
+                        if best is None or depth < best[0]:
+                            best = (depth, p)
+            bend = next(b for b in geo.realBends() if b["number"] == n)
+            xs = [q[0] for q in geo.points]
+            zs = [q[1] for q in geo.points]
+            profile = math.hypot(max(xs) - min(xs), max(zs) - min(zs))
+            size = max(14.0 * (bend["radius"] + geo.thickness), 0.6 * profile)
+            return best[1], min(size, profile + 4.0 * geo.thickness)
+
+        def focusBend(self, n):
+            """Bring bend ``n`` to the middle of the 3D view, zoomed in."""
+            try:
+                target = self.bendView(n)
+                if target is None:
+                    return
+                point, size = target
+                view = Gui.ActiveDocument.ActiveView
+                if hasattr(view, "stopAnimating"):
+                    view.stopAnimating()
+                cam = view.getCameraNode()
+                direction = view.getViewDirection()
+                ortho = cam.getTypeId().getName() == "OrthographicCamera"
+                start = FreeCAD.Vector(*cam.position.getValue().getValue())
+                if ortho:
+                    distance = cam.focalDistance.getValue()
+                    h0, h1 = cam.height.getValue(), size
+                else:
+                    distance = size / (2.0 * math.tan(cam.heightAngle.getValue() / 2.0))
+                    h0 = h1 = None
+                end = point - direction * distance
+                f0 = cam.focalDistance.getValue()
+            except Exception as error:
+                FreeCAD.Console.PrintLog(f"Roll: can not zoom to the bend: {error}\n")
+                return
+            steps = 12
+            self.zoomStep = 0
+
+            def step():
+                self.zoomStep += 1
+                t = self.zoomStep / steps
+                t = t * t * (3.0 - 2.0 * t)
+                try:
+                    pos = start + (end - start) * t
+                    cam.position.setValue(pos.x, pos.y, pos.z)
+                    cam.focalDistance.setValue(f0 + (distance - f0) * t)
+                    if ortho:
+                        cam.height.setValue(h0 + (h1 - h0) * t)
+                except Exception:
+                    return
+                if self.zoomStep < steps:
+                    QtCore.QTimer.singleShot(16, step)
+            step()
 
         def addSelection(self, doc, objName, sub, _pnt):
             """Selection observer: a bend face picked in the 3D view."""

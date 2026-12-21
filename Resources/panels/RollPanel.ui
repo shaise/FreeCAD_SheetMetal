@@ -322,6 +322,16 @@
        </widget>
       </item>
       <item>
+       <widget class="QCheckBox" name="zoomToBend">
+        <property name="text">
+         <string>Zoom to the selected bend</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
        <widget class="QLabel" name="bendHint">
         <property name="text">
          <string>Select a row to see the bend, or click a bend in the 3D view. Type a radius or a diameter to change that bend only; clear it to use the bend radius above.</string>
