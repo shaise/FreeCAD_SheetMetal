@@ -151,6 +151,14 @@ def sketchRollProfile(sketch):
     if wire.isClosed():
         raise RollException("The roll profile must be open")
     vertexes = [v.Point for v in wire.OrderedVertexes]
+
+    # Start the profile at the end drawn first, so bend numbers follow
+    # the sketch whatever order the chain is sorted in.
+    def firstEdgeAt(point):
+        return min(i for i, e in enumerate(edges)
+                   if any(v.Point.distanceToPoint(point) < 1e-7 for v in e.Vertexes))
+    if firstEdgeAt(vertexes[-1]) < firstEdgeAt(vertexes[0]):
+        vertexes.reverse()
     # Merge collinear lines so a straight run gives one face.
     points3d = [vertexes[0]]
     for i in range(1, len(vertexes) - 1):
@@ -196,12 +204,15 @@ class RollGeometry:
 
     The profile is an open polyline; every corner gets a bend whose
     inside radius is ``radius`` (as Make Wall does), with concentric
-    inside and outside arcs.  The profile is revolved around the Z axis
+    inside and outside arcs.  ``radii`` gives the inside radius of single
+    bends, one entry per corner of ``points`` in their order: a negative
+    entry, or a missing one, uses ``radius``.  The profile is revolved around the Z axis
     of ``frame`` from ``start`` degrees by ``sweep`` degrees.
     """
 
     def __init__(self, points, thickness, reference="Inside", radius=0.0, angle=360.0,
-                 gap=0.0, kfactor=0.5, frame=None, startMode="centred", reversed_=False):
+                 gap=0.0, kfactor=0.5, frame=None, startMode="centred", reversed_=False,
+                 radii=None):
         if thickness <= eps:
             raise RollException("The thickness must be greater than zero")
         if radius < 0.0:
@@ -212,12 +223,21 @@ class RollGeometry:
         points = [tuple(p) for p in points]
         if len(points) < 2:
             raise RollException("The roll profile needs at least one line")
+        corners = len(points) - 2
+        radii = list(radii or [])[:corners]
+        radii += [-1.0] * (corners - len(radii))
+        # Bend numbers (from 1) follow the order of the given profile.
+        numbers = list(range(1, corners + 1))
         normals = self._normals(points)
         weight = sum(n[0] * _len2(_vec2(a, b))
                      for n, a, b in zip(normals, points[:-1], points[1:]))
         if weight < 0.0:
             points.reverse()
+            radii.reverse()
+            numbers.reverse()
             normals = self._normals(points)
+        self.radii = [r if r is not None and r >= 0.0 else radius for r in radii]
+        self.bendNumbers = numbers
         self.points, self.normals = points, normals
         self.dirs = [(-n[1], n[0]) for n in normals]
         # Offsets of the inside (towards the axis) and outside surfaces.
@@ -269,10 +289,11 @@ class RollGeometry:
                 raise RollException("The roll profile folds back on itself")
             # Left turns bend around the inside of the sheet.
             concaveInside = cross > 0.0
+            radius = self.radii[i - 1]
             if concaveInside:
-                dc = self.innerOffset - self.radius
+                dc = self.innerOffset - radius
             else:
-                dc = self.outerOffset + self.radius
+                dc = self.outerOffset + radius
             p = self.points[i]
             a = _add2(p, na, dc)
             b = _add2(p, nb, dc)
@@ -284,7 +305,8 @@ class RollGeometry:
             trims[i - 1][1] = trimA
             trims[i][0] = trimB
             self.bends.append({"centre": centre, "dc": dc, "angle": angle,
-                               "concaveInside": concaveInside, "index": i})
+                               "concaveInside": concaveInside, "index": i,
+                               "radius": radius, "number": self.bendNumbers[i - 1]})
         for i, (t0, t1) in enumerate(trims):
             length = _len2(_vec2(self.points[i], self.points[i + 1]))
             if t0 + t1 > length + 1e-7:
@@ -317,6 +339,40 @@ class RollGeometry:
             prims.append(("L", current, end))
         return prims
 
+    def realBends(self):
+        """Bends of the profile, ordered by their number."""
+        return sorted((b for b in self.bends if b is not None), key=lambda b: b["number"])
+
+    def bendOfFace(self, face, tolerance=1e-4):
+        """The bend whose inside or outside surface is ``face``, or None."""
+        if isinstance(face.Surface, (Part.Plane, Part.Cylinder, Part.Cone)):
+            return None
+        local = face.transformed(self.localToShape().inverse())
+        umin, umax, vmin, vmax = local.ParameterRange
+        best, error = None, None
+        for u, v in ((0.5, 0.5), (0.3, 0.7)):
+            p = local.valueAt(umin + u * (umax - umin), vmin + v * (vmax - vmin))
+            q = (math.hypot(p.x, p.y), p.z)
+            for bend in self.bends:
+                if bend is None:
+                    continue
+                d = _len2(_vec2(bend["centre"], q))
+                e = min(abs(d - abs(self.innerOffset - bend["dc"])),
+                        abs(d - abs(self.outerOffset - bend["dc"])))
+                if error is None or e < error:
+                    best, error = bend, e
+        scale = max(1.0, max(abs(c) for p in self.points for c in p))
+        return best if error is not None and error <= tolerance * scale else None
+
+    def bendFaces(self, shape):
+        """{bend number: [face names]} of the bends of ``shape``."""
+        faces = {}
+        for i, face in enumerate(shape.Faces):
+            bend = self.bendOfFace(face)
+            if bend is not None:
+                faces.setdefault(bend["number"], []).append(f"Face{i + 1}")
+        return faces
+
     @staticmethod
     def _edge(prim, reverse=False):
         pts = [Vector(p[0], 0.0, p[1]) for p in prim[1:]]
@@ -346,22 +402,23 @@ class RollGeometry:
         return shell
 
 def smCreateRollFromSketch(sketch, thickness=1.0, angle=360.0, gap=0.0,
-                           reference="Inside", kfactor=0.5, reversed_=False, radius=0.0):
+                           reference="Inside", kfactor=0.5, reversed_=False, radius=0.0,
+                           radii=None):
     """Roll the profile of a sketch around its axis.
 
     The roll starts at the sketch plane and turns around the axis by the
     rolled angle, less the seam gap.  Corners get bends of inside radius
-    ``radius``.
+    ``radius``, or the radius ``radii`` gives for single bends.
     """
     return rollGeometryFromSketch(sketch, thickness, angle, gap, reference, kfactor,
-                                  reversed_, radius).solid()
+                                  reversed_, radius, radii).solid()
 
 
 def rollGeometryFromSketch(sketch, thickness=1.0, angle=360.0, gap=0.0, reference="Inside",
-                           kfactor=0.5, reversed_=False, radius=0.0):
+                           kfactor=0.5, reversed_=False, radius=0.0, radii=None):
     points, frame = sketchRollProfile(sketch)
     return RollGeometry(points, thickness, reference, radius, angle, gap, kfactor,
-                        frame=frame, startMode="sketch", reversed_=reversed_)
+                        frame=frame, startMode="sketch", reversed_=reversed_, radii=radii)
 
 
 def rollGeometry(type_="Cylinder", thickness=1.0, diameter=100.0, topDiameter=50.0,
@@ -1250,8 +1307,9 @@ class RollStrip:
     def _addBend(self, bend, y, kfactorFunc):
         geo, t = self.geo, self.thickness
         i = bend["index"]
-        k = kfactorFunc(geo.radius, t) if geo.radius > eps else kfactorFunc(eps, t)
-        rho = geo.radius + k * t
+        radius = bend["radius"]
+        k = kfactorFunc(radius, t) if radius > eps else kfactorFunc(eps, t)
+        rho = radius + k * t
         sgn = 1.0 if bend["concaveInside"] else -1.0
         c2 = bend["centre"]
         c = Vector(c2[0], 0.0, c2[1])
@@ -1267,7 +1325,7 @@ class RollStrip:
         # Inner and outer surfaces of the bend, measured from its neutral
         # surface away from the centre.
         self.bands.append({"kind": "A", "y0": y, "y1": y + width, "k": k, "rho": rho,
-                           "c": c, "axis": axis, "a0": a0, "radius": geo.radius,
+                           "c": c, "axis": axis, "a0": a0, "radius": radius,
                            "angle": bend["angle"], "concave": bend["concaveInside"]})
         return y + width
 
@@ -1703,6 +1761,11 @@ class SMRoll:
         SheetMetalTools.smAddLengthProperty(obj, "Radius",
             translate("SMRoll", "Inside bend radius at the corners of a sketch profile",
                       "Property"), 1.0)
+        if not hasattr(obj, "BendRadii"):
+            SheetMetalTools.smAddProperty(obj, "App::PropertyFloatList", "BendRadii",
+                translate("SMRoll", "Inside radius of single bends of a sketch profile, one "
+                          "value per bend from the start of the profile (bend 1, 2, ...). "
+                          "A negative value uses Radius", "Property"))
         SheetMetalTools.smAddBoolProperty(obj, "Reversed",
             translate("SMRoll", "Roll the sketch profile the other way around the axis",
                       "Property"), False)
@@ -1730,6 +1793,7 @@ class SMRoll:
         fp.setEditorMode("TopDiameter", 0 if fp.RollType == "Cone" and not fromSketch else 2)
         fp.setEditorMode("Reversed", 0 if fromSketch else 2)
         fp.setEditorMode("Radius", 0 if fromSketch else 2)
+        fp.setEditorMode("BendRadii", 0 if fromSketch else 2)
 
     def getRollGeometry(self, fp):
         self.addVerifyProperties(fp)
@@ -1745,7 +1809,8 @@ class SMRoll:
                                           reference=fp.DiameterReference,
                                           kfactor=fp.KFactor,
                                           reversed_=fp.Reversed,
-                                          radius=fp.Radius.Value)
+                                          radius=fp.Radius.Value,
+                                          radii=list(fp.BendRadii))
         if fp.Thickness.Value <= eps:
             raise RollException("The thickness must be greater than zero")
         return rollGeometry(type_=fp.RollType,
@@ -1973,7 +2038,7 @@ class SMRefoldFeature:
 ###################################################################################################
 
 if SheetMetalTools.isGuiLoaded():
-    from PySide import QtCore
+    from PySide import QtCore, QtGui
 
     Gui = FreeCAD.Gui
 
@@ -2012,7 +2077,9 @@ if SheetMetalTools.isGuiLoaded():
                                (self.form.kFactorSpin, "KFactor"),
                                (self.form.radiusSpin, "Radius")):
                 SheetMetalTools.taskConnectSpin(obj, spin, prop, refresh)
-            SheetMetalTools.taskConnectCheck(obj, self.form.reversedCheck, "Reversed")
+            SheetMetalTools.taskConnectCheck(obj, self.form.reversedCheck, "Reversed",
+                                             self.refreshBends)
+            self.bendTable = _BendTable(obj, self.form.bendTable)
             self.defineByChanged()
             self.form.sketchName.setText(obj.Sketch.Label if obj.Sketch is not None else "")
             self.typeChanged()
@@ -2026,8 +2093,13 @@ if SheetMetalTools.isGuiLoaded():
             self.form.angleSpin.setEnabled(not byGap)
             self.refreshComputed()
 
+        def refreshBends(self, _value=None):
+            if hasattr(self, "bendTable"):
+                self.bendTable.refresh()
+
         def refreshComputed(self, _value=None):
             """Show the computed gap or angle after a recompute."""
+            self.refreshBends()
             for spin, prop in ((self.form.angleSpin, "Angle"), (self.form.gapSpin, "Gap")):
                 if spin.isEnabled():
                     continue
@@ -2049,6 +2121,7 @@ if SheetMetalTools.isGuiLoaded():
             self.form.radiusSpin.setVisible(fromSketch)
             self.form.radiusLabel.setVisible(fromSketch)
             self.form.reversedLabel.setVisible(fromSketch)
+            self.form.groupBends.setVisible(fromSketch)
             self.form.diameterReferenceLabel.setText(
                 translate("SheetMetal", "Sketch line is") if fromSketch
                 else translate("SheetMetal", "Diameters measured on"))
@@ -2060,10 +2133,163 @@ if SheetMetalTools.isGuiLoaded():
             return True
 
         def accept(self):
+            self.bendTable.close()
             return SheetMetalTools.taskAccept(self)
 
         def reject(self):
+            self.bendTable.close()
             return SheetMetalTools.taskReject(self)
+
+    class _BendTable:
+        """Bends of a sketch roll in a table: a row shows its bend in the
+        3D view, a bend picked in the 3D view selects its row, and the
+        radius or diameter of a single bend can be changed."""
+
+        RADIUS, DIAMETER = 2, 3
+
+        def __init__(self, obj, table):
+            self.obj, self.table = obj, table
+            self.busy = False
+            self.faces = {}
+            table.verticalHeader().setVisible(False)
+            header = table.horizontalHeader()
+            header.setSectionResizeMode(QtGui.QHeaderView.Stretch)
+            header.setSectionResizeMode(0, QtGui.QHeaderView.ResizeToContents)
+            for col, tip in ((self.RADIUS, translate("SheetMetal", "Inside radius of the bend")),
+                             (self.DIAMETER, translate("SheetMetal",
+                                                       "Inside diameter of the bend (2 x radius)"))):
+                headerItem = table.horizontalHeaderItem(col)
+                if headerItem is not None:
+                    headerItem.setToolTip(tip)
+            table.itemSelectionChanged.connect(self.rowSelected)
+            table.itemChanged.connect(self.itemChanged)
+            Gui.Selection.addObserver(self)
+            self.refresh()
+
+        def close(self):
+            try:
+                Gui.Selection.removeObserver(self)
+            except Exception:
+                pass
+
+        def geometry(self):
+            try:
+                return self.obj.Proxy.getRollGeometry(self.obj)
+            except Exception:
+                return None
+
+        def refresh(self):
+            if self.obj.Sketch is None:
+                return
+            geo = self.geometry()
+            bends = geo.realBends() if geo is not None else []
+            overrides = list(self.obj.BendRadii)
+            self.faces = geo.bendFaces(self.obj.Shape) if geo is not None else {}
+            self.busy = True
+            selected = self.currentNumber()
+            self.table.setRowCount(len(bends))
+            for row, bend in enumerate(bends):
+                n = bend["number"]
+                own = n <= len(overrides) and overrides[n - 1] >= 0.0
+                cells = (str(n), f"{math.degrees(bend['angle']):.2f}°",
+                         f"{bend['radius']:.3f}", f"{2.0 * bend['radius']:.3f}")
+                for col, text in enumerate(cells):
+                    item = QtGui.QTableWidgetItem(text)
+                    item.setData(QtCore.Qt.UserRole, n)
+                    if col < self.RADIUS:
+                        item.setFlags(item.flags() & ~QtCore.Qt.ItemIsEditable)
+                    else:
+                        font = item.font()
+                        font.setBold(own)
+                        item.setFont(font)
+                        item.setToolTip(translate("SheetMetal", "Own radius of this bend")
+                                        if own else
+                                        translate("SheetMetal", "Uses the bend radius"))
+                    self.table.setItem(row, col, item)
+                if n == selected:
+                    self.table.selectRow(row)
+            rows = max(1, len(bends))
+            self.table.setFixedHeight(self.table.horizontalHeader().height() + 4
+                                      + sum(self.table.rowHeight(r) for r in range(rows))
+                                      if bends else 60)
+            self.busy = False
+
+        def currentNumber(self):
+            items = self.table.selectedItems()
+            return items[0].data(QtCore.Qt.UserRole) if items else None
+
+        def rowSelected(self):
+            if self.busy:
+                return
+            n = self.currentNumber()
+            if n is None:
+                return
+            self.busy = True
+            Gui.Selection.clearSelection()
+            for name in self.faces.get(n, []):
+                Gui.Selection.addSelection(self.obj, name)
+            self.busy = False
+
+        def addSelection(self, doc, objName, sub, _pnt):
+            """Selection observer: a bend face picked in the 3D view."""
+            if self.busy or objName != self.obj.Name or not sub.startswith("Face"):
+                return
+            for n, names in self.faces.items():
+                if sub in names:
+                    for row in range(self.table.rowCount()):
+                        if self.table.item(row, 0).data(QtCore.Qt.UserRole) == n:
+                            self.busy = True
+                            self.table.selectRow(row)
+                            self.busy = False
+                            return
+
+        def itemChanged(self, item):
+            if self.busy or item.column() not in (self.RADIUS, self.DIAMETER):
+                return
+            n = item.data(QtCore.Qt.UserRole)
+            text = item.text().strip().replace(",", ".")
+            for unit in ("mm",):
+                text = text.replace(unit, "").strip()
+            overrides = list(self.obj.BendRadii)
+            overrides += [-1.0] * (n - len(overrides))
+            if text == "":
+                overrides[n - 1] = -1.0
+            else:
+                try:
+                    value = float(text)
+                except ValueError:
+                    self.refresh()
+                    return
+                if item.column() == self.DIAMETER:
+                    value /= 2.0
+                if value < 0.0:
+                    self.refresh()
+                    return
+                overrides[n - 1] = value
+            while overrides and overrides[-1] < 0.0:
+                overrides.pop()
+            previous = list(self.obj.BendRadii)
+            self.obj.BendRadii = overrides
+            if self.geometry() is None:
+                # The radius does not fit: keep the previous one.
+                self.obj.BendRadii = previous
+                message = translate("SheetMetal",
+                                    "The radius of bend {} does not fit its lines").format(n)
+                FreeCAD.Console.PrintWarning(message + "\n")
+                self.showMessage(message)
+            else:
+                self.showMessage(None)
+                self.obj.recompute()
+            self.refresh()
+
+        def showMessage(self, message):
+            hint = self.table.parent().findChild(QtGui.QLabel, "bendHint")
+            if hint is None:
+                return
+            if not hasattr(self, "hintText"):
+                self.hintText = hint.text()
+            hint.setStyleSheet("color: #c0392b;" if message else "")
+            hint.setText(message if message else self.hintText)
 
     class SMRollCommandClass:
         """Create a rolled cylinder or cone."""

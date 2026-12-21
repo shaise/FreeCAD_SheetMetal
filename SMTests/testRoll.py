@@ -365,6 +365,61 @@ class TestRollBends(unittest.TestCase):
         self.assertAlmostEqual(SheetMetalRoll.rollStrip(roll, shape, faces[0], k).length,
                                strip.length, places=9)
 
+    def test_single_bend_radius(self):
+        lines = [((50, 0), (50, 60)), ((50, 60), (60, 60)), ((60, 60), (60, 70))]
+        roll = self.makeRoll(lines)
+        k = constantK(0.4)
+        geo = roll.Proxy.getRollGeometry(roll)
+        self.assertEqual([b["radius"] for b in geo.realBends()], [1.0, 1.0])
+        faces = geo.bendFaces(roll.Shape)
+        self.assertEqual(sorted(faces), [1, 2])
+        self.assertEqual([len(f) for f in faces.values()], [2, 2])
+        # Bend 2 (the second corner of the sketch) gets its own radius.
+        roll.BendRadii = [-1.0, 3.0]
+        self.doc.recompute()
+        self.assertTrue(roll.Shape.isValid())
+        geo = roll.Proxy.getRollGeometry(roll)
+        self.assertEqual([(b["number"], b["radius"]) for b in geo.realBends()],
+                         [(1, 1.0), (2, 3.0)])
+        shape = roll.Shape
+        for number, names in geo.bendFaces(shape).items():
+            radii = sorted(shape.getElement(n).Surface.MinorRadius for n in names)
+            inside = geo.realBends()[number - 1]["radius"]
+            self.assertAlmostEqual(radii[0], inside, places=9)
+            self.assertAlmostEqual(radii[1], inside + 2.0, places=9)
+        # The strip has the allowance of each bend.
+        name = rollFaces(shape)[0]
+        strip = SheetMetalRoll.rollStrip(roll, shape, name, k)
+        straight = sum(b["y1"] - b["y0"] for b in strip.bands if b["kind"] == "L")
+        allowance = math.pi / 2.0 * ((1.0 + 0.8) + (3.0 + 0.8))
+        self.assertAlmostEqual(strip.width, straight + allowance, places=9)
+        solid, _flat, _t, bends = SheetMetalRoll.unrollPart(roll, shape, name, k)
+        self.assertTrue(solid.isValid())
+        back = SheetMetalRoll.refoldPart(roll, solid, shape, name, k)
+        self.assertAlmostEqual(shape.cut(back).Volume, 0.0, places=4)
+        self.assertAlmostEqual(back.cut(shape).Volume, 0.0, places=4)
+        # Extra entries are ignored; a too large radius is reported.
+        roll.BendRadii = [-1.0, 3.0, 7.0]
+        self.doc.recompute()
+        self.assertTrue(roll.Shape.isValid())
+        roll.BendRadii = [20.0]
+        with self.assertRaises(SheetMetalRoll.RollException):
+            roll.Proxy.getRollGeometry(roll)
+
+    def test_bend_numbers_follow_the_sketch(self):
+        # Drawn from the top down: the profile is reversed internally, the
+        # bend numbers still count from the first line of the sketch.
+        lines = [((60, 70), (60, 60)), ((60, 60), (50, 60)), ((50, 60), (50, 0))]
+        roll = self.makeRoll(lines)
+        roll.BendRadii = [2.5]
+        self.doc.recompute()
+        geo = roll.Proxy.getRollGeometry(roll)
+        self.assertEqual([(b["number"], b["radius"]) for b in geo.realBends()],
+                         [(1, 2.5), (2, 1.0)])
+        # Bend 1 is the corner at (60, 60) of the sketch.
+        c = geo.realBends()[0]["centre"]
+        self.assertGreater(c[0], 55.0)
+
     def test_unfold_from_the_seam_faces(self):
         k = constantK(0.4)
         for lines in ([((50, 0), (50, 60)), ((50, 60), (60, 60)), ((60, 60), (60, 70))],

@@ -96,7 +96,7 @@ In engineering mode, such "non-visually-inspectable" values are not assigned wit
 ### Rolled Sheet
 `SheetMetal_Roll` makes rolled sheets in the active Body: cylinders, cones, and sheets rolled from a sketch profile.
 * Without a selection it makes a cylinder or a cone from its diameters (inside, mean or outside) and height.
-* With a sketch selected, the sketch lines are the profile and its first construction line (or its vertical axis) is the roll axis. Corners of the profile get bends with the inside radius set in the panel.
+* With a sketch selected, the sketch lines are the profile and its first construction line (or its vertical axis) is the roll axis. Corners of the profile get bends with the inside radius set in the panel. The *Bends* table of the panel lists every bend (numbered from the first line of the sketch): a row shows its bend in the 3D view, a bend picked in the 3D view selects its row, and typing an inside radius or diameter changes that bend only, as when a die gives some bends another radius (property `BendRadii`, a negative value uses the bend radius). The unfold strip uses the allowance of each bend.
 * The roll is defined either by its seam gap or by its rolled angle; the other value is computed and shown read-only.
 
 To get the flat blank, select the inside or outside face of a cylindrical or conical part and use Unfold. The blank is computed on the neutral surface with the K-factor of the Unfold (rectangle for cylinders, annular sector for cones).

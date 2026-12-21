@@ -283,6 +283,58 @@
     </widget>
    </item>
    <item>
+    <widget class="QGroupBox" name="groupBends">
+     <property name="title">
+      <string>Bends</string>
+     </property>
+     <layout class="QVBoxLayout" name="bendsLayout">
+      <item>
+       <widget class="QTableWidget" name="bendTable">
+        <property name="selectionBehavior">
+         <enum>QAbstractItemView::SelectRows</enum>
+        </property>
+        <property name="selectionMode">
+         <enum>QAbstractItemView::SingleSelection</enum>
+        </property>
+        <property name="columnCount">
+         <number>4</number>
+        </property>
+        <column>
+         <property name="text">
+          <string>#</string>
+         </property>
+        </column>
+        <column>
+         <property name="text">
+          <string>Angle</string>
+         </property>
+        </column>
+        <column>
+         <property name="text">
+          <string>Inside R</string>
+         </property>
+        </column>
+        <column>
+         <property name="text">
+          <string>Inside Ø</string>
+         </property>
+        </column>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="bendHint">
+        <property name="text">
+         <string>Select a row to see the bend, or click a bend in the 3D view. Type a radius or a diameter to change that bend only; clear it to use the bend radius above.</string>
+        </property>
+        <property name="wordWrap">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
     <widget class="QLabel" name="hintLabel">
      <property name="text">
       <string>To roll a sketch, select it before starting the command. Its lines are the profile; the axis is its first construction line or its vertical axis. To get the flat blank, select the inside or outside face of a cylindrical or conical part and use Unfold; Refold rolls an edited flat back.</string>
