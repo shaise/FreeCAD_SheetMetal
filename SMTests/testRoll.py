@@ -398,6 +398,13 @@ class TestRollBends(unittest.TestCase):
         back = SheetMetalRoll.refoldPart(roll, solid, shape, name, k)
         self.assertAlmostEqual(shape.cut(back).Volume, 0.0, places=4)
         self.assertAlmostEqual(back.cut(shape).Volume, 0.0, places=4)
+        # The refolded part has real cylinders and tori, so the radius of
+        # its faces can be measured.
+        kinds = [type(f.Surface).__name__ for f in back.Faces]
+        self.assertNotIn("SurfaceOfRevolution", kinds)
+        minor = sorted(round(f.Surface.MinorRadius, 6) for f in back.Faces
+                       if isinstance(f.Surface, Part.Toroid))
+        self.assertEqual(minor, [1.0, 3.0, 3.0, 5.0])
         # Extra entries are ignored; a too large radius is reported.
         roll.BendRadii = [-1.0, 3.0, 7.0]
         self.doc.recompute()

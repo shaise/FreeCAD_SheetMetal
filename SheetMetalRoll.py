@@ -1125,6 +1125,23 @@ def _wallFace(e0, e1):
     return Part.makeRuledSurface(e0, e1)
 
 
+def _planarFace(face):
+    """``face`` (a flat ring made as a surface of revolution) on a plane."""
+    try:
+        normal = face.normalAt(*face.Surface.parameter(face.Vertexes[0].Point))
+        planar = Part.Face(Part.Plane(face.Vertexes[0].Point, normal), face.OuterWire)
+        holes = [w for w in face.Wires if not w.isSame(face.OuterWire)]
+        if holes:
+            planar.cutHoles(holes)
+        planar.validate()
+        if (planar.Surface.TypeId == "Part::GeomPlane" and planar.isValid()
+                and abs(planar.Area - face.Area) <= 1e-6 * max(1.0, face.Area)):
+            return planar
+    except Part.OCCError:
+        pass
+    return face
+
+
 def wrapFlatFace(plane, mapping, inner, outer):
     """Wrap a flat face of the neutral plane onto a curved sheet.
 
@@ -1134,9 +1151,29 @@ def wrapFlatFace(plane, mapping, inner, outer):
     neutral surface.  The sheet goes from ``inner`` to ``outer`` and its
     edges are square to the neutral surface.
     """
+    from FreeCAD import Base
+
     outer_wire = plane.OuterWire
     holes = [w for w in plane.Wires if not w.isSame(outer_wire)]
-    surfaces = [mapping.offsetSurface(inner), mapping.offsetSurface(outer)]
+
+    def surfaceAt(h):
+        analytic = getattr(mapping, "analyticSurface", None)
+        analytic = analytic(h) if analytic is not None else None
+        if analytic is None:
+            return mapping.offsetSurface(h), None
+        return analytic[0], analytic[1:]
+    surfaces = [surfaceAt(inner), surfaceAt(outer)]
+
+    def onSurface(curve, surface):
+        surface, change = surface
+        if change is not None:
+            a, sign = change
+            curve = curve.copy()
+            if sign < 0.0:
+                curve.mirror(Base.Vector2d(0, 0), Base.Vector2d(1, 0))
+            if a:
+                curve.translate(Base.Vector2d(0, a))
+        return curve.toShape(surface, curve.FirstParameter, curve.LastParameter)
 
     def wirePcurves(wire):
         curves = []
@@ -1157,20 +1194,21 @@ def wrapFlatFace(plane, mapping, inner, outer):
 
     loops = [wirePcurves(outer_wire)] + [wirePcurves(h) for h in holes]
 
-    def faceOn(surface):
-        wiresOn = [Part.Wire([c.toShape(surface, c.FirstParameter, c.LastParameter)
-                              for c in loop]) for loop in loops]
-        f = Part.Face(surface, wiresOn[0])
+    def faceOn(surface, h):
+        wiresOn = [Part.Wire([onSurface(c, surface) for c in loop]) for loop in loops]
+        f = Part.Face(surface[0], wiresOn[0])
         if len(wiresOn) > 1:
             f.cutHoles(wiresOn[1:])
         f.validate()
+        if getattr(mapping, "isPlanar", lambda _h: False)(h):
+            f = _planarFace(f)
         return f
 
-    faces = [faceOn(surf) for surf in surfaces]
+    faces = [faceOn(surf, h) for surf, h in zip(surfaces, (inner, outer))]
     for loop in loops:
         for c in loop:
-            e0 = c.toShape(surfaces[0], c.FirstParameter, c.LastParameter)
-            e1 = c.toShape(surfaces[1], c.FirstParameter, c.LastParameter)
+            e0 = onSurface(c, surfaces[0])
+            e1 = onSurface(c, surfaces[1])
             faces.append(_wallFace(e0, e1))
     shell = Part.Shell(faces)
     shell.sewShape()
@@ -1236,6 +1274,49 @@ class _BandMapping:
 
     def offsetSurface(self, h):
         return Part.SurfaceOfRevolution(self.curve(h), Vector(), Vector(0, 0, 1))
+
+    def analyticSurface(self, h):
+        """The surface at ``h`` as a cylinder, cone or torus, so FreeCAD
+        tools (Measure, Make Wall...) see the radius of the faces.
+
+        Returns (surface, a, s): its parameters are (u, a + s * v) of
+        offsetSurface's (u, v), with s = +1 or -1.  None for a flat ring
+        or a degenerate torus."""
+        b = self.band
+        if b["kind"] == "L":
+            line = self.curve(h)
+            p, d = line.Location, line.Direction
+            if abs(d.z) < 1e-12:
+                return None
+            sign = 1.0 if d.z > 0.0 else -1.0
+            if abs(d.x) < 1e-12:
+                surface = Part.Cylinder()
+                surface.Radius = p.x
+                return surface, p.z, sign
+            surface = Part.Cone()
+            surface.Center = Vector(0, 0, p.z)
+            surface.Radius = p.x
+            surface.SemiAngle = math.atan2(sign * d.x, sign * d.z)
+            return surface, 0.0, sign
+        circle = self.curve(h)
+        c, minor = circle.Center, circle.Radius
+        if c.x <= minor + 1e-9:
+            return None
+        surface = Part.Toroid()
+        surface.Center = Vector(0, 0, c.z)
+        surface.MajorRadius = c.x
+        surface.MinorRadius = minor
+
+        def angle(t):
+            q = circle.value(t) - c
+            return math.atan2(q.z, q.x)
+        a = angle(0.0)
+        quarter = (angle(math.pi / 2.0) - a) % (2.0 * math.pi)
+        return surface, a, 1.0 if quarter < math.pi else -1.0
+
+    def isPlanar(self, h):
+        b = self.band
+        return b["kind"] == "L" and abs(self.curve(h).Direction.z) < 1e-12
 
     def point(self, x, y):
         u, v = self.inverse(x, y)
