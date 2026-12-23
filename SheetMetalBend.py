@@ -68,6 +68,8 @@ def smFindMatchingVert(shape, edge, vertid):
 
 def smFindEdgeByVerts(shape, vert1, vert2):
     for edge in shape.Edges:
+        if len(edge.Vertexes) < 2:  # closed edges (circles) have a single vertex
+            continue
         if vert1.isSame(edge.Vertexes[0]) and vert2.isSame(edge.Vertexes[1]):
             break
         if vert1.isSame(edge.Vertexes[1]) and vert2.isSame(edge.Vertexes[0]):
