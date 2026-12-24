@@ -56,11 +56,11 @@ def smMakeFace(vertex, face, edges, relief):
     p1 = vertex.Point
     p2 = p1 + relief * Edgedir1
     p3 = p2 + relief * Edgedir3
-    if not (face.isInside(p3, 0.0, True)):
+    if not (face.isInside(p3, smEpsilon, True)):
         p3 = p2 + relief * Edgedir3 * -1
     p6 = p1 + relief * Edgedir2
     p5 = p6 + relief * Edgedir4
-    if not (face.isInside(p5, 0.0, True)):
+    if not (face.isInside(p5, smEpsilon, True)):
         p5 = p6 + relief * Edgedir4 * -1
     # print([p1,p2,p3,p5,p6,p1])
 
