@@ -100,6 +100,8 @@ SheetMetal WB can be installed via the [Addon Manager](https://github.com/FreeCA
 * FreeCAD Forum announcement/discussion [thread](https://forum.freecad.org/viewtopic.php?f=3&t=60818) 
 
 #### Release notes:
+* V0.8.31 24 Dec 2026:  Fix Make Bend and corner relief issues by [@pascallaf1975][pascallaf1975].
+                      - Add better error messages when using invalid extend sketches.  
 * V0.8.30 29 Nov 2026:  Fix wrong K-factor calculation.  
 * V0.8.29 26 Nov 2026:  Fix fold a wall bug.  
 * V0.8.28 24 Nov 2026:  Improve fold face selection heuristic.  
@@ -390,6 +392,7 @@ SheetMetal WB can be installed via the [Addon Manager](https://github.com/FreeCA
 [romanbme81]: https://github.com/romanbme81
 [kanocz]: https://github.com/kanocz
 [RRhino8687]: https://github.com/RRhino8687
+[pascallaf1975]: https://github.com/pascallaf1975
 [topic82482]: https://forum.freecad.org/viewtopic.php?t=82482
 [30]: https://github.com/shaise/FreeCAD_SheetMetal/issues/30
 [33]: https://github.com/shaise/FreeCAD_SheetMetal/issues/33

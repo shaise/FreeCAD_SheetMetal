@@ -430,15 +430,43 @@ if SheetMetalTools.isGuiLoaded():
                     }
 
         def GetValidSelection(self):
-            if len(Gui.Selection.getSelection()) != 1:
+            sel = Gui.Selection.getSelectionEx()
+            if len(sel) != 1:
                 return None
-            selSketch = Gui.Selection.getSelection()[0]
+            sel = sel[0]
+            selSketch = sel.Object
             if not selSketch.isDerivedFrom("Sketcher::SketchObject"):
                 return None
             selobj, selFaceNames = selSketch.AttachmentSupport[0]
             if not selobj.isDerivedFrom("Part::Feature"):
                 return None
+            # TBD: support internal faces of sketch
+            # if len(sel.SubObjects) > 0 and isinstance(sel.SubObjects[0], Part.Face):
+            #     selSketch = sel.SubObjects[0]
             return (selSketch, selobj, selFaceNames)
+
+        def VerifyValidSketch(self, sketch):
+            validSketch = False
+            if sketch.AttachmentSupport and len(sketch.AttachmentSupport) > 0:
+                asup = sketch.AttachmentSupport[0]
+                if (len(asup) >= 2 and asup[0].isDerivedFrom("Part::Feature") and 
+                    len(asup[1]) > 0 and asup[1][0].startswith('Face')
+                ):
+                    validSketch = True
+            if not validSketch:
+                SheetMetalTools.smWarnDialog(
+                    translate("SheetMetal", "Sketch must be attached to a sheet metal face")
+                )
+            else:
+                if not sketch.Shape.Wires[0].isClosed():
+                    SheetMetalTools.smWarnDialog(
+                        translate("SheetMetal", "Sketch must be a cloded wire. This command\n" \
+                        "does not work with multiple internal sketch faces.")
+                    )
+                    validSketch = False
+
+            return validSketch
+            
 
         def Activated(self):
             sel = self.GetValidSelection()
@@ -446,6 +474,8 @@ if SheetMetalTools.isGuiLoaded():
                 FreeCAD.Console.PrintError("Please select a valid sketch attached to a face.\n")
                 return
             selSketch, selobj, selFaceNames = sel
+            if not self.VerifyValidSketch(selSketch):
+                return
             newObj, activeBody = SheetMetalTools.smCreateNewObject(selobj, "Extend")
             SMExtrudeWall(newObj, selobj, selFaceNames, selSketch)
             SMViewProviderTree(newObj.ViewObject)

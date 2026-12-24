@@ -106,7 +106,7 @@ if isGuiLoaded():
     def smWarnDialog(msg):
         diag = QtGui.QMessageBox(
             QtGui.QMessageBox.Warning,
-            FreeCAD.Qt.translate("QMessageBox", "Error in macro MessageBox"),
+            FreeCAD.Qt.translate("QMessageBox", "SheetMetal command error"),
             msg,
         )
         diag.setWindowModality(QtCore.Qt.ApplicationModal)
