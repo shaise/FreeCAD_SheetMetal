@@ -34,6 +34,7 @@ import SheetMetalLookup
 
 import SheetMetalBendCuts
 import SheetMetalKfactor
+import SheetMetalRoll
 import SheetMetalTools
 import SheetMetalUnfolder
 from engineering_mode import engineering_mode_enabled
@@ -187,6 +188,51 @@ def get_sheet_thickness(baseObject, baseFace):
 # Object class
 ###################################################################################################
 
+# Properties set by the Unfold itself, which do not ask for a new flat.
+_outputProperties = {"Shape", "UnfoldSketches", "Visibility", "Label", "Label2", "Proxy",
+                     "FollowedBody", "Placement", "ExpressionEngine"}
+_ownChanges = set()      # Unfolds whose own settings changed.
+_updatingNow = set()     # Unfolds being updated after a Body change.
+_pendingUpdates = {}     # Document name -> names of Unfolds to update.
+
+
+def _objectKey(obj):
+    doc = getattr(obj, "Document", None)
+    return (doc.Name if doc is not None else "", obj.Name)
+
+
+def _deferUpdate(fp):
+    names = _pendingUpdates.setdefault(fp.Document.Name, set())
+    if not names:
+        from PySide import QtCore
+
+        QtCore.QTimer.singleShot(0, lambda name=fp.Document.Name: _runDeferredUpdates(name))
+    names.add(fp.Name)
+
+
+def _runDeferredUpdates(docName):
+    doc = FreeCAD.listDocuments().get(docName)
+    if doc is None:
+        _pendingUpdates.pop(docName, None)
+        return
+    if getattr(doc, "Recomputing", False):
+        # Try again once the running recompute is over.
+        from PySide import QtCore
+
+        QtCore.QTimer.singleShot(50, lambda: _runDeferredUpdates(docName))
+        return
+    names = _pendingUpdates.pop(docName, set())
+    objs = [doc.getObject(n) for n in names]
+    objs = [o for o in objs if o is not None]
+    for obj in objs:
+        _updatingNow.add(_objectKey(obj))
+        obj.touch()
+    if objs:
+        doc.recompute()
+    for obj in objs:
+        _updatingNow.discard(_objectKey(obj))
+
+
 class SMUnfold:
     """Class object for the unfold command."""
 
@@ -217,6 +263,23 @@ class SMUnfold:
         obj.Proxy = self
         self.UnfoldSketches = []
 
+    @staticmethod
+    def updateFollowedBody(obj):
+        """Link the Body of the unfolded part, so the unfold depends on
+        all of the Body and not only on the selected feature."""
+        body = None
+        if getattr(obj, "FollowBody", False) and obj.baseObject and obj.baseObject[1]:
+            base, _face = SheetMetalTools.smGetSubElementName(obj.baseObject[1][0])
+            base = base if base is not None else obj.baseObject[0]
+            if base is not None and base.TypeId == "PartDesign::Body":
+                body = base
+            elif base is not None:
+                body = SheetMetalTools.smGetParentBody(base)
+            if body is not None and SheetMetalTools.smGetParentBody(obj) is body:
+                body = None  # An object in the Body cannot depend on it.
+        if obj.FollowedBody is not body:
+            obj.FollowedBody = body
+
     def applyWaveDefaults(self, obj):
         """Scale untouched factory values to thickness when entering Wave."""
         defaults = [("BendCutMaxCut", 3.0, 6.0),
@@ -239,6 +302,22 @@ class SMUnfold:
             setattr(obj, name, factor * thickness)
 
     def addVerifyProperties(self, obj):
+        SheetMetalTools.smAddBoolProperty(obj,
+            "FollowBody",
+            translate("SheetMetal",
+                "Unfold the last folded state of the Body, so features added after "
+                "the selected one show in the flat"),
+            True,
+        )
+        SheetMetalTools.smAddProperty(obj,
+            "App::PropertyLink",
+            "FollowedBody",
+            translate("SheetMetal",
+                "Body followed with FollowBody: any change in it recomputes the unfold"),
+            None,
+            "Hidden",
+        )
+        self.updateFollowedBody(obj)
         SheetMetalTools.smAddProperty(obj,
             "App::PropertyFloatConstraint",
             "KFactor",
@@ -352,6 +431,9 @@ class SMUnfold:
         return None
 
     def onChanged(self, obj, prop):
+        if prop not in _outputProperties:
+            # A setting of the Unfold itself: recompute it right away.
+            _ownChanges.add(_objectKey(obj))
         if prop == "Visibility":
             isVisible = obj.Visibility
             visibleSketches = obj.Proxy.visibleSketches if isVisible else []
@@ -391,8 +473,13 @@ class SMUnfold:
             return None
         return SheetMetalBendCuts.normalize_profile_sketch(sketch)
 
-    def newUnfolder(self, obj, baseObject, baseFace):
-        """Use new unfolder system."""
+    def newUnfolder(self, obj, baseObject, baseFace, flat=None):
+        """Use new unfolder system.
+
+        ``flat``, when given, is an edited copy of the flat lying where
+        the unfolded shape is: it is shown instead, with its holes and
+        outline in the sketches.
+        """
         FreeCAD.Console.PrintMessage("Using V2 unfolding system\n")
         if obj.MaterialSheet in ["_manual", "_none"]:
             bac = BendAllowanceCalculator.from_single_value(obj.KFactor, obj.KFactorStandard)
@@ -416,6 +503,8 @@ class SMUnfold:
         sel_face, unfolded_shape, bend_lines, root_normal, bend_infodata = SheetMetalNewUnfolder.getUnfold(
             bac, baseObject, baseFace
         )
+        if flat is not None and unfolded_shape is not None:
+            unfolded_shape = flat
 
         sketches = []
         if obj.GenerateSketch and unfolded_shape is not None:
@@ -580,6 +669,68 @@ class SMUnfold:
             )
         return shape, sketches
 
+    def rollKFactorFunction(self, obj):
+        """Return f(inside_radius, thickness) giving the ANSI K-factor."""
+        din = obj.KFactorStandard == "din"
+        if obj.MaterialSheet in ["_manual", "_none"]:
+            kfactor = obj.KFactor / 2.0 if din else obj.KFactor
+            return lambda _radius, _thickness: kfactor
+        if obj.MaterialSheet.startswith("csv_"):
+            def csvKFactor(_radius, thickness):
+                k_val = SheetMetalLookup.get_k_factor_from_csv(obj.MaterialSheet, thickness)
+                return k_val / 2.0 if din else k_val
+            return csvKFactor
+        if not NewUnfolderAvailable:
+            raise SheetMetalRoll.RollException(
+                "Unfolding a rolled sheet with a material definition sheet "
+                "needs the networkx package")
+        sheet = FreeCAD.ActiveDocument.getObject(obj.MaterialSheet)
+        if sheet is None:
+            sheet = FreeCAD.ActiveDocument.getObjectsByLabel(obj.MaterialSheet)[0]
+        return BendAllowanceCalculator.from_spreadsheet(sheet).get_k_factor
+
+    def rollUnfolder(self, obj, baseObject, baseFace):
+        """Unroll the selected cylindrical or conical face of a rolled
+        sheet (see SheetMetalRoll)."""
+        FreeCAD.Console.PrintMessage("Using roll unfolding system\n")
+        shape = baseObject.Shape.transformed(baseObject.Placement.toMatrix().inverse())
+        kfactorFunc = self.rollKFactorFunction(obj)
+        solid, flatFace, _thickness, bends = SheetMetalRoll.unrollPart(
+            baseObject, shape, baseFace, kfactorFunc)
+        sketches = []
+        if not obj.GenerateSketch:
+            return solid, sketches
+        if not NewUnfolderAvailable:
+            SMLogger.warning(translate("SheetMetal",
+                "The flat sketch of a rolled sheet needs the networkx package\n"))
+            return solid, sketches
+        extraction = SheetMetalNewUnfolder.SketchExtraction
+        edges = SheetMetalRoll.flatPatternEdges(flatFace)
+        bendEdges = [line for line, _angle in bends]
+        if not obj.SeparateSketchLayers:
+            edges = edges + bendEdges
+        sketches.append(extraction.edges_to_sketch_object(
+            edges, f"{obj.Label}_Sketch", obj.UnfoldSketches, obj.Proxy.SketchColor))
+        if obj.SeparateSketchLayers and bendEdges:
+            bendSketch = extraction.edges_to_sketch_object(
+                bendEdges, f"{obj.Label}_Sketch_Bends", obj.UnfoldSketches,
+                obj.Proxy.BendLineColor)
+            # Same style as the bend lines of the V2 unfolder.
+            if FreeCAD.GuiUp:
+                bendSketch.ViewObject.DrawStyle = "Dashdot"
+            sketches.append(bendSketch)
+        if bends and getattr(obj, "ShowBendAngles", False):
+            infos = [SheetMetalNewUnfolder.BendInfo(line, angle, 0.0) for line, angle in bends]
+            labels = SheetMetalNewUnfolder.getBendLabels(infos, obj.FontSize.Value)
+            if labels.Edges:
+                labelSketch = extraction.edges_to_sketch_object(
+                    labels.Edges, f"{obj.Label}_Sketch_Bend_Labels", obj.UnfoldSketches,
+                    obj.Proxy.BendLabelColor)
+                if FreeCAD.GuiUp:
+                    labelSketch.ViewObject.PointSize = 0
+                sketches.append(labelSketch)
+        return solid, sketches
+
     def execute(self, fp):
         """Print a short message when doing a recomputation.
 
@@ -588,10 +739,34 @@ class SMUnfold:
 
         """
         self.addVerifyProperties(fp)
-        baseObj, baseFace = SheetMetalTools.smGetSubElementName(fp.baseObject[1][0])
-        if baseObj is None:
-            baseObj = fp.baseObject[0]
-        if not NewUnfolderAvailable or SheetMetalTools.use_old_unfolder():
+        if (fp.ManualRecompute and not SheetMetalTools.smForceRecompute
+                and not fp.Shape.isNull()):
+            # Keep the current flat until Unfold Update is used.
+            SheetMetalTools.smAddToRecompute(fp)
+            return
+        key = _objectKey(fp)
+        ownChange = key in _ownChanges
+        _ownChanges.discard(key)
+        if (FreeCAD.GuiUp and fp.FollowBody and not ownChange and not fp.Shape.isNull()
+                and not SheetMetalTools.smForceRecompute and key not in _updatingNow):
+            # The Body changed: let the Body show its new state first and
+            # update this flat pattern right after (one recompute holds
+            # the screen until all of it is done).
+            _deferUpdate(fp)
+            return
+        _updatingNow.discard(key)
+        v2 = NewUnfolderAvailable and not SheetMetalTools.use_old_unfolder()
+        baseObj, baseFace = SheetMetalRoll.unfoldBase(fp, allowFlat=v2)
+        if isinstance(baseObj, SheetMetalRoll._FlatAtTip):
+            # The flat worked on in the Body: unfold the folded part for
+            # the bend lines, and show the edited flat.
+            shape, sketches = self.newUnfolder(fp, baseObj.Base, baseObj.BaseFace,
+                                               flat=baseObj.Flat)
+        elif SheetMetalRoll.isRollPart(baseObj, baseObj.Shape, baseFace):
+            # Rolled sheets have no flat root face: unroll the selected
+            # cylindrical or conical face instead.
+            shape, sketches = self.rollUnfolder(fp, baseObj, baseFace)
+        elif not NewUnfolderAvailable or SheetMetalTools.use_old_unfolder():
             shape, sketches = self.oldUnfolder(fp, baseObj, baseFace)
         else:
             shape, sketches = self.newUnfolder(fp, baseObj, baseFace)
@@ -659,6 +834,10 @@ if SheetMetalTools.isGuiLoaded():
     class SMUnfoldTaskPanel:
         """Task Panel for the unfold function."""
 
+        # (new Unfold object, selected object, face) while the command
+        # creates the panel of a new Unfold.
+        bodyFeatureFor = None
+
         def __init__(self, obj):
             QtCore.QDir.addSearchPath("Icons", SheetMetalTools.icons_path)
             self.obj = obj
@@ -668,6 +847,41 @@ if SheetMetalTools.isGuiLoaded():
             obj.Proxy.addVerifyProperties(obj)
 
             self.setupUi(obj)
+            self.setupBodyFeature()
+
+        def setupBodyFeature(self):
+            """Check box for the Unfold feature in the Body (new Unfolds
+            of the tip of a Body only)."""
+            self.bodyFeatureFrom = None
+            self.chkBodyFeature = None
+            pending = SMUnfoldTaskPanel.bodyFeatureFor
+            if pending is None or pending[0] is not self.obj:
+                return
+            _obj, selobj, subName = pending
+            if not SheetMetalRoll.canAddUnfoldFeature(selobj, subName):
+                return
+            self.bodyFeatureFrom = (selobj, subName)
+            self.chkBodyFeature = QtGui.QCheckBox(
+                translate("SheetMetal", "Add Unfold feature in the Body"))
+            self.chkBodyFeature.setToolTip(translate("SheetMetal",
+                "Also unfold the part inside its Body, to work on the flat with\n"
+                "PartDesign and sheet metal tools and Refold it afterwards"))
+            self.chkBodyFeature.setChecked(
+                SheetMetalTools.params.GetBool("defaultBodyUnfoldFeature", False))
+            self.form.layout().insertWidget(1, self.chkBodyFeature)
+
+        def addBodyFeature(self):
+            if self.chkBodyFeature is None:
+                return None
+            checked = self.chkBodyFeature.isChecked()
+            SheetMetalTools.params.SetBool("defaultBodyUnfoldFeature", checked)
+            if checked and not getattr(self.obj, "BodyUnfoldFeature", ""):
+                previous = self.bodyFeatureFrom[0]
+                feature = SheetMetalRoll.addUnfoldFeature(self.obj, *self.bodyFeatureFrom)
+                if feature is not None:
+                    SheetMetalRoll.keepShowing(previous, feature)
+                    return previous, feature
+            return None
 
         def _boolToState(self, bool):
             return QtCore.Qt.Checked if bool else QtCore.Qt.Unchecked
@@ -847,7 +1061,15 @@ if SheetMetalTools.isGuiLoaded():
                 return False
             if not self.checkBendCutsValid():
                 return False
+            added = self.addBodyFeature()
+            # The Unfold feature in the Body follows the K-factor settings
+            # chosen here.
+            feature = self.obj.Document.getObject(getattr(self.obj, "BodyUnfoldFeature", ""))
+            if feature is not None:
+                SheetMetalRoll.copyUnfoldSettings(self.obj, feature)
             self.recomputeObject(True)
+            if added is not None:
+                SheetMetalRoll.showResult(*added)
             self.obj.ViewObject.Transparency = self.obj.Proxy.UnfoldTransparency
             SheetMetalTools.taskSaveDefaults(self.obj, smUnfoldDefaultVars)
             SheetMetalTools.taskSaveDefaults(self.obj.Proxy, smUnfoldNonSavedDefaultVars)
@@ -1022,7 +1244,8 @@ if SheetMetalTools.isGuiLoaded():
                     "ToolTip": translate(
                         "SheetMetal",
                         "Flatten folded sheet metal object.\n"
-                        "1. Select flat face on sheetmetal shape.\n"
+                        "1. Select flat face on sheetmetal shape\n"
+                        "   (or the inside/outside face of a rolled sheet).\n"
                         "2. Change parameters from task Panel to create "
                         "unfold Shape & Flatten drawing.",
                         ),
@@ -1040,7 +1263,13 @@ if SheetMetalTools.isGuiLoaded():
             newObj.Label = label
             SMUnfold(newObj, selobj, sel.SubElementNames)
             SMUnfoldViewProvider(newObj.ViewObject)
-            SheetMetalTools.smAddNewObject(selobj, newObj, activeBody, SMUnfoldTaskPanel)
+            # The task panel offers an Unfold feature at the tip of the
+            # Body too, to work on the flat and Refold it inside the Body.
+            SMUnfoldTaskPanel.bodyFeatureFor = (newObj, selobj, sel.SubElementNames[0])
+            try:
+                SheetMetalTools.smAddNewObject(selobj, newObj, activeBody, SMUnfoldTaskPanel)
+            finally:
+                SMUnfoldTaskPanel.bodyFeatureFor = None
 
         def IsActive(self):
             if (len(Gui.Selection.getSelection()) != 1
@@ -1048,7 +1277,8 @@ if SheetMetalTools.isGuiLoaded():
             ):
                 return False
             selFace = Gui.Selection.getSelectionEx()[0].SubObjects[0]
-            return isinstance(selFace.Surface, Part.Plane)
+            return (isinstance(selFace.Surface, Part.Plane)
+                    or SheetMetalRoll.isRollFace(selFace))
 
 
     class SMRecomputeUnfoldsCommandClass:
@@ -1064,19 +1294,35 @@ if SheetMetalTools.isGuiLoaded():
                     "Accel": "UU",
                     "ToolTip": translate(
                         "SheetMetal",
-                        "Update all unfold objects.\n"
+                        "Update all unfold objects of the document, also those set to\n"
+                        "manual update, to the latest state of their parts.\n"
                         ),
                     }
 
+        @staticmethod
+        def unfoldObjects():
+            doc = FreeCAD.ActiveDocument
+            if doc is None:
+                return []
+            return [obj for obj in doc.Objects
+                    if type(getattr(obj, "Proxy", None)).__name__ == "SMUnfold"]
+
         def Activated(self):
+            doc = FreeCAD.ActiveDocument
+            doc.openTransaction("Unfold Update")
             SheetMetalTools.smForceRecompute = True
-            for obj in list(SheetMetalTools.smObjectsToRecompute):
-                obj.touch()
-            FreeCAD.ActiveDocument.recompute()
-            SheetMetalTools.smForceRecompute = False
+            try:
+                for obj in self.unfoldObjects():
+                    obj.touch()
+                doc.recompute()
+            finally:
+                SheetMetalTools.smForceRecompute = False
+                doc.commitTransaction()
+            for obj in self.unfoldObjects():
+                SheetMetalTools.smRemoveFromRecompute(obj)
 
         def IsActive(self):
-            return len(SheetMetalTools.smObjectsToRecompute) > 0
+            return len(self.unfoldObjects()) > 0
 
 
     class SMUnfoldUnattendedCommandClass:
@@ -1120,7 +1366,8 @@ if SheetMetalTools.isGuiLoaded():
             ):
                 return False
             selFace = Gui.Selection.getSelectionEx()[0].SubObjects[0]
-            return isinstance(selFace.Surface, Part.Plane)
+            return (isinstance(selFace.Surface, Part.Plane)
+                    or SheetMetalRoll.isRollFace(selFace))
 
 
     Gui.addCommand("SheetMetal_UnattendedUnfold", SMUnfoldUnattendedCommandClass())

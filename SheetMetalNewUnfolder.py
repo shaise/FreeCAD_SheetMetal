@@ -1192,21 +1192,40 @@ def unroll_cylinder(
                 Vector(x1, y1 * y_scale_factor), Vector(x2, y2 * y_scale_factor)
             )
             flattened_edges.append(line)
-        elif isinstance(edge_on_surface, Part.Geom2d.BSplineCurve2d):
-            poles_and_weights = edge_on_surface.getPolesAndWeights()
+        else:
+            # Any other curve (B-spline, ellipse, circle...) as a
+            # B-spline: the unrolling map is affine in (u, v), so mapping
+            # its poles maps the curve exactly.
+            if isinstance(edge_on_surface, Part.Geom2d.BSplineCurve2d):
+                spline2d = edge_on_surface
+            elif hasattr(edge_on_surface, "toBSpline"):
+                spline2d = edge_on_surface.toBSpline(e_param_min, e_param_max)
+            else:
+                errmsg = (
+                    f"Unhandled curve type when unfolding face: {type(edge_on_surface)}"
+                )
+                raise TypeError(errmsg)
+            poles_and_weights = spline2d.getPolesAndWeights()
             poles = [
-                (v - vmin, (u - umin) * y_scale_factor, 0)
+                Vector(v - vmin, (u - umin) * y_scale_factor, 0)
                 for u, v, _ in poles_and_weights
             ]
             weights = [w for _, _, w in poles_and_weights]
             spline = Part.BSplineCurve()
-            spline.buildFromPolesMultsKnots(poles=poles, weights=weights)
-            flattened_edges.append(spline.toShape())
-        else:
-            errmsg = (
-                f"Unhandled curve type when unfolding face: {type(edge_on_surface)}"
+            spline.buildFromPolesMultsKnots(
+                poles,
+                spline2d.getMultiplicities(),
+                spline2d.getKnots(),
+                spline2d.isPeriodic(),
+                spline2d.Degree,
+                weights,
             )
-            raise TypeError(errmsg)
+            if spline2d is edge_on_surface:
+                first, last = e_param_min, e_param_max
+            else:
+                # The conversion already holds only the edge's part.
+                first, last = spline2d.FirstParameter, spline2d.LastParameter
+            flattened_edges.append(spline.toShape(first, last))
     mirror_base_pos = Vector(overall_height / 2, bend_allowance / 2)
     # There are four possible orientations of the face corresponding to
     # four quadrants of the 2D plane. Whether flipping across the
@@ -1348,11 +1367,17 @@ def compute_unbend_transform(
     return alignment_transform, overall_transform, uvref
 
 def unfold(
-    shape: Part.Shape, root_face_index: int, bac: BendAllowanceCalculator
+    shape: Part.Shape, root_face_index: int, bac: BendAllowanceCalculator,
+    face_transforms: dict = None,
 ) -> tuple[list[Part.Edge], list[BendInfo]]:
     """Given a solid body of a sheet metal part and a reference face, computes
     a solid representation of the unbent object, as well as a compound object
     containing straight edges for each bend centerline.
+
+    If ``face_transforms`` is a dict, it is filled with, for every face
+    index of the unfolded side of the sheet, the matrix that brings the
+    face to the flat (``"matrix"``) and, for bends, the matrix of the
+    bend's reference corner (``"alignment"``). Refold uses them.
     """
     graph_of_sheet_faces = build_graph_of_tangent_faces(shape, root_face_index)
     thickness = EstimateThickness.using_best_method(shape, root_face_index)
@@ -1411,6 +1436,7 @@ def unfold(
         # Determine the unbent face shape from the reference UV position.
         # Also get a bend line across the middle of the flattened face.
         dg.nodes[e[1]]["unbend_transform"] = overall_transform
+        dg.nodes[e[1]]["alignment"] = alignment_transform
         try:
             flattened_edges, bend_info = unroll_cylinder(
                 bend_part, uvref, bac, thickness, seam_edges
@@ -1448,6 +1474,11 @@ def unfold(
         # Use reduce() to do repeated matrix multiplication
         # Matrix() * M_1 * M_2 * ... * M_N for N matrices.
         final_mat = reduce(multiply_operator, list_of_matrices, Matrix())
+        if face_transforms is not None:
+            face_transforms[face_id] = {
+                "matrix": final_mat,
+                "alignment": node_data[face_id].get("alignment"),
+            }
         # Bent faces of the input shape are swapped for their unbent
         # versions.
         if "sketch_lines" in node_data[face_id]:
@@ -1486,7 +1517,8 @@ def getBendLabels(bend_infodata: list[BendInfo], bend_label_size: float = 2.0) -
     return Part.makeCompound(label_edges)
 
 def getUnfold(
-    bac: BendAllowanceCalculator, solid: Part.Feature, facename: str
+    bac: BendAllowanceCalculator, solid: Part.Feature, facename: str,
+    face_transforms: dict = None,
 ) -> tuple[Part.Face, Part.Shape, Part.Compound, Vector, list[BendInfo]]:
     object_placement = solid.Placement.toMatrix()
     shp = solid.Shape.transformed(object_placement.inverse())
@@ -1501,7 +1533,7 @@ def getUnfold(
         except ValueError:
             errmsg = f"Invalid shape name: {facename}"
             raise RuntimeError(errmsg)
-    sketch_lines, bend_lines_info = unfold(shp, root_face_index, bac)
+    sketch_lines, bend_lines_info = unfold(shp, root_face_index, bac, face_transforms)
     sketch_align_transform = SketchExtraction.move_to_origin(
         Part.makeCompound(sketch_lines), shp.Faces[root_face_index]
     )

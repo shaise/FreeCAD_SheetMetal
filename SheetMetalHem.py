@@ -676,8 +676,7 @@ if SheetMetalTools.isGuiLoaded():
                         newObj.setExpression("radius", root.Label + ".Radius")
                     elif hasattr(root, "radius"):
                         newObj.setExpression("radius", root.Label + ".radius")
-            newObj.baseObject[0].ViewObject.Visibility = False
-            doc.recompute()
+            SheetMetalTools.smRecomputeShowingBase(newObj.baseObject[0], newObj)
             dialog = SMHemTaskPanel(newObj)
             SheetMetalTools.updateTaskTitleIcon(dialog)
             Gui.Control.showDialog(dialog)

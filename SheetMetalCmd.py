@@ -2307,8 +2307,7 @@ if SheetMetalTools.isGuiLoaded():
                         newObj.setExpression("radius", root.Label + ".Radius")
                     elif hasattr(root, "radius"):
                         newObj.setExpression("radius", root.Label + ".radius")
-            newObj.baseObject[0].ViewObject.Visibility = False
-            doc.recompute()
+            SheetMetalTools.smRecomputeShowingBase(newObj.baseObject[0], newObj)
             # 'checkRefFace' turn bendtype to 'Offset' when face
             # reference is before the command.
             dialog = SMBendWallTaskPanel(newObj, checkRefFace)

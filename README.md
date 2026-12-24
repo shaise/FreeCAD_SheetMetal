@@ -91,6 +91,29 @@ In engineering mode, such "non-visually-inspectable" values are not assigned wit
 2. Edit -> Preferences -> SheetMetal 
 3. Select `enabled` in `Engineering UX Mode` field.
 
+# Rolled Sheet, Unfold and Refold features
+
+### Rolled Sheet
+`SheetMetal_Roll` makes rolled sheets in the active Body: cylinders, cones, and sheets rolled from a sketch profile.
+* Without a selection it makes a cylinder or a cone from its diameters (inside, mean or outside) and height.
+* With a sketch selected, the sketch lines are the profile and its first construction line (or its vertical axis) is the roll axis. Corners of the profile get bends with the inside radius set in the panel. The *Bends* table of the panel lists every bend (numbered from the first line of the sketch): a row shows its bend in the 3D view and zooms to it (option "Zoom to the selected bend"), a bend picked in the 3D view selects its row, and typing an inside radius or diameter changes that bend only, as when a die gives some bends another radius (property `BendRadii`, a negative value uses the bend radius). The unfold strip uses the allowance of each bend.
+* The roll is defined either by its seam gap or by its rolled angle; the other value is computed and shown read-only.
+
+To get the flat blank, select the inside or outside face of a cylindrical or conical part and use Unfold. The blank is computed on the neutral surface with the K-factor of the Unfold (rectangle for cylinders, annular sector for cones).
+A profile with bends unfolds to a single strip: its straight parts plus the bend allowance of every bend, with bend lines in the unfold sketch. The strip length is the rolled angle at the neutral radius of the selected face (`UnrollReference` = *Selected face*) or of the centroid of the profile; parts at other radii are stretched or shrunk when rolled, as in the real process. Selecting a seam face (a face at the gap) unrolls the strip from that seam, using the centroid radius. Refold rolls every part back onto its own surface, and holes and cutouts of the rolled part show in its strip.
+
+### Unfold and Refold features in a Body
+When the unfolded face belongs to the tip of a PartDesign Body, the Unfold task panel offers *Add Unfold feature in the Body* (off by default, the last choice is remembered). Unfold always makes its separate flat object; with the option it also adds an *Unfold feature* to the Body. The flat can then be edited with PartDesign or SheetMetal tools (holes, pockets, extruded cutouts, walls...), and `SheetMetal_Refold` folds it back:
+* planar faces go back with the inverse of the unfold transformation,
+* bend strips (and rolled sheets) are wrapped back with the same bend allowance, so holes across bends are bent with the sheet,
+* material added outside the original flat follows the face or edge it is attached to.
+* faces are split as in the folded part, so tools such as Make Wall work on the refolded part as on the original.
+
+Refold also works outside a Body, on a separate Unfold object or a feature made on it.
+
+### Unfold follows the Body
+With `FollowBody` (on by default) an Unfold object follows the features added to the Body after the selected one. While the Body ends on a flat that is being worked on after an Unfold feature, the Unfold object shows that flat with its changes (holes, cuts...). With *Manual update* checked it keeps its flat until `SheetMetal_UnfoldUpdate` is used, which updates all the Unfold objects of the document.
+
 # Installation
 SheetMetal WB can be installed via the [Addon Manager](https://github.com/FreeCAD/FreeCAD-addons) (from Tools menu)
 
