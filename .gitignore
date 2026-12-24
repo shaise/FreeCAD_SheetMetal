@@ -1,2 +1,5 @@
 *.pyc
 /SheetMetal2.py
+SMTests/*.log
+SMTests/failed/
+SMTests/results/

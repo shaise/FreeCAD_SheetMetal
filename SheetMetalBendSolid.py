@@ -106,7 +106,16 @@ def wrap_bspline(bspline, radius, zero_vert, center, axis, zero_vert_normal):
     return new_bspline.toShape()
 
 
-def wrap_face(face, radius, axis, normal, zero_vert, center, zero_vert_normal):
+def _is_zero(value, tolerance):
+    return value == 0.0 if tolerance == 0.0 else abs(value) <= tolerance
+
+
+def _is_unit(value, tolerance):
+    return value in [1.0, -1.0] if tolerance == 0.0 else abs(abs(value) - 1.0) <= tolerance
+
+
+def wrap_face(face, radius, axis, normal, zero_vert, center, zero_vert_normal,
+              tolerance=0.0):
     """Wraps a face onto the surface of a cylinder by wrapping
     its edges.
 
@@ -119,6 +128,9 @@ def wrap_face(face, radius, axis, normal, zero_vert, center, zero_vert_normal):
         center: The center point of the cylinder's base.
         zero_vert_normal: A normal vector to the plane defined
             by `zero_vert`.
+        tolerance: For recognizing straight edges parallel or perpendicular
+            to the axis, which are wrapped exactly (as lines or arcs). The
+            default 0 requires exact float equality.
 
     Returns:
         A list of Part.Shape objects representing the wrapped edges of
@@ -141,11 +153,11 @@ def wrap_face(face, radius, axis, normal, zero_vert, center, zero_vert_normal):
             mid_point = start_point + line_normal/2.0
             line_normal.normalize()
 
-            if (line_normal.dot(axis) == 0.0
-                    and abs(
+            if (_is_zero(line_normal.dot(axis), tolerance)
+                    and _is_zero(abs(
                             start_point.distanceToPlane(center, normal)
                             - end_point.distanceToPlane(center, normal)
-                            ) == 0.0
+                            ), tolerance)
             ):
                 # Handling for specific geometric conditions.
                 point1 = get_point_on_cylinder(zero_vert, start_point, radius, center, axis,
@@ -156,14 +168,14 @@ def wrap_face(face, radius, axis, normal, zero_vert, center, zero_vert_normal):
                                                zero_vert_normal)
                 arc = Part.Arc(point1, point2, point3)
                 edges.append(arc.toShape())
-            elif line_normal.dot(axis) in [1.0, -1.0]:
+            elif _is_unit(line_normal.dot(axis), tolerance):
                 # Direct line along the axis.
                 point1 = get_point_on_cylinder(zero_vert, start_point, radius, center, axis,
                                                zero_vert_normal)
                 point2 = get_point_on_cylinder(zero_vert, end_point, radius, center, axis,
                                                zero_vert_normal)
                 edges.append(Part.makeLine(point1, point2))
-            elif line_normal.dot(normal) in [1.0, -1.0]:
+            elif _is_unit(line_normal.dot(normal), tolerance):
                 # Direct line along the normal.
                 point1 = get_point_on_cylinder(zero_vert, start_point, radius, center, axis,
                                                zero_vert_normal)
@@ -180,7 +192,8 @@ def wrap_face(face, radius, axis, normal, zero_vert, center, zero_vert_normal):
     return edges
 
 
-def bend_solid(sel_face, sel_edge, bend_r, thickness, neutral_radius, axis, flipped):
+def bend_solid(sel_face, sel_edge, bend_r, thickness, neutral_radius, axis, flipped,
+               tolerance=0.0):
     """Bends a solid along a specified axis and radius.
 
     Args:
@@ -191,6 +204,7 @@ def bend_solid(sel_face, sel_edge, bend_r, thickness, neutral_radius, axis, flip
         neutral_radius: The neutral radius of bending.
         axis: The axis along which to bend.
         flipped: Boolean indicating if the bend is inverted.
+        tolerance: Passed to `wrap_face`.
 
     Returns:
         A Part.Shape object representing the bent solid.
@@ -212,7 +226,7 @@ def bend_solid(sel_face, sel_edge, bend_r, thickness, neutral_radius, axis, flip
     outWire = sel_face.OuterWire
     # Part.show(outWire, "outWire")
     wrap_wire = wrap_face(outWire, neutral_radius, axis, normal, zero_vert, center,
-                          zero_vert_normal)
+                          zero_vert_normal, tolerance)
     edge_list = Part.__sortEdges__(wrap_wire)
     wire = Part.Wire(edge_list)
     # Part.show(myWire, "myWire")
@@ -225,7 +239,7 @@ def bend_solid(sel_face, sel_edge, bend_r, thickness, neutral_radius, axis, flip
     for fWire in sel_face.Wires:
         if not outWire.isEqual(fWire):
             wrap_wire = wrap_face(fWire, neutral_radius, axis, normal, zero_vert, center,
-                                  zero_vert_normal)
+                                  zero_vert_normal, tolerance)
             edge_list = Part.__sortEdges__(wrap_wire)
             wire = Part.Wire(edge_list)
             # Part.show(myWire, "myWire")
