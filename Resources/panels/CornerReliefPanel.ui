@@ -84,6 +84,83 @@
     </widget>
    </item>
    <item>
+    <widget class="QCheckBox" name="checkMiter">
+     <property name="toolTip">
+      <string>Close the corner: both bends and walls continue up to where they meet, the walls cut square to the sheet. The existing corner (old reliefs, weld tabs) is replaced</string>
+     </property>
+     <property name="text">
+      <string>Miter corner</string>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QWidget" name="frameMiterGap" native="true">
+     <layout class="QHBoxLayout" name="horizontalLayout_8">
+      <property name="leftMargin">
+       <number>0</number>
+      </property>
+      <property name="topMargin">
+       <number>4</number>
+      </property>
+      <property name="rightMargin">
+       <number>0</number>
+      </property>
+      <property name="bottomMargin">
+       <number>4</number>
+      </property>
+      <item>
+       <widget class="QLabel" name="labelMiterGap">
+        <property name="text">
+         <string>Miter Gap</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="Gui::QuantitySpinBox" name="unitMiterGap" native="true">
+        <property name="toolTip">
+         <string>Gap between the two walls: open corner, across the gap; with overlap, between the edge of one wall and the inside of the other. 0 closes the corner</string>
+        </property>
+        <property name="sizePolicy">
+         <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
+          <horstretch>0</horstretch>
+          <verstretch>0</verstretch>
+         </sizepolicy>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="labelMiterOverlap">
+        <property name="text">
+         <string>Overlap</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QComboBox" name="comboMiterOverlap">
+        <property name="toolTip">
+         <string>Which wall runs past the other and covers its edge, seen from outside the corner with the flat face down. None: open corner, both walls cut square where they meet</string>
+        </property>
+        <item>
+         <property name="text">
+          <string>None</string>
+         </property>
+        </item>
+        <item>
+         <property name="text">
+          <string>Left</string>
+         </property>
+        </item>
+        <item>
+         <property name="text">
+          <string>Right</string>
+         </property>
+        </item>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
     <widget class="QGroupBox" name="groupBox">
      <property name="sizePolicy">
       <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
@@ -97,6 +174,19 @@
      <layout class="QVBoxLayout" name="verticalLayout_2">
       <item>
        <layout class="QHBoxLayout" name="horizontalLayout_3">
+        <item>
+         <widget class="QRadioButton" name="radioNone">
+          <property name="toolTip">
+           <string>No relief: with Miter corner, only the corner is closed</string>
+          </property>
+          <property name="text">
+           <string>None</string>
+          </property>
+          <attribute name="buttonGroup">
+           <string notr="true">groupReliefType</string>
+          </attribute>
+         </widget>
+        </item>
         <item>
          <widget class="QRadioButton" name="radioCircular">
           <property name="text">
@@ -243,9 +333,9 @@
       <item>
        <layout class="QHBoxLayout" name="horizontalLayout_4">
         <item>
-         <widget class="QRadioButton" name="radioAbsolute">
+         <widget class="QRadioButton" name="radioRelative">
           <property name="text">
-           <string>Absolute</string>
+           <string>Relative</string>
           </property>
           <attribute name="buttonGroup">
            <string notr="true">groupReliefSize</string>
@@ -253,9 +343,9 @@
          </widget>
         </item>
         <item>
-         <widget class="QRadioButton" name="radioRelative">
+         <widget class="QRadioButton" name="radioAbsolute">
           <property name="text">
-           <string>Relative</string>
+           <string>Absolute</string>
           </property>
           <attribute name="buttonGroup">
            <string notr="true">groupReliefSize</string>
@@ -380,6 +470,16 @@
        </layout>
       </item>
      </layout>
+    </widget>
+   </item>
+   <item>
+    <widget class="QCheckBox" name="checkRefine">
+     <property name="toolTip">
+      <string>Merge the faces the corner relief leaves split. Turn it off if it is slow or causes problems</string>
+     </property>
+     <property name="text">
+      <string>Refine</string>
+     </property>
     </widget>
    </item>
    <item>
