@@ -629,6 +629,10 @@ def _withoutLooseEdges(shape):
     if (not result.isValid() or len(result.Solids) != len(shape.Solids)
             or abs(result.Volume - shape.Volume) > 1e-6 * max(abs(shape.Volume), 1.0)):
         return shape
+    # Where two walls touch along a line only, those edges hold that contact: without them the
+    # shape intersects itself.
+    if not _checked(result) and _checked(shape):
+        return shape
     return result
 
 
@@ -868,6 +872,7 @@ class SMCorner:
         self.closed = False
         self.closedUpper = False    # The same for a hat's or box's upper bends.
         self.wallEnds, self.cover = [None, None], None      # `rimHole`.
+        self.holeOnly = [False, False]      # `_findHoleOnly`.
         # The rims that `separate` ended: start, normal, direction, where they end, full width.
         self.rims = []
         self.rimTools = []          # What the relief takes from the rims (`rejoin`).
@@ -2331,10 +2336,34 @@ class SMCorner:
             raise _cornerError("Could not extend the bend up to the corner")
         return parts[0] if len(parts) == 1 else _removeSplitter(self._fuse(parts[0], parts[1:]))
 
+    def _tabPocket(self, index, missing, count=3):
+        """Whether `missing`, an opening in leg `index`, was left by an old weld tab of the
+        other leg that ran into this one's bend: part of its wall lies on the other leg's
+        bend cylinder, which no hole of the leg's own has."""
+        other = self.legs[1 - index]
+        axis = _unit(other.cyl.Surface.Axis)
+        if abs(axis.dot(self.legs[index].alongBend)) > 1 - 1e-6:
+            return False
+        for face in missing.Faces:
+            u1, u2, v1, v2 = face.ParameterRange
+            points = []
+            for step in range(count * count):
+                u = u1 + (u2 - u1) * (step % count + 0.5) / count
+                v = v1 + (v2 - v1) * (step // count + 0.5) / count
+                if face.isPartOfDomain(u, v):
+                    points.append(face.valueAt(u, v) - other.cyl.Surface.Center)
+            distances = [(point - axis * point.dot(axis)).Length for point in points]
+            if len(points) > 1 and any(
+                    all(abs(distance - radius) < _CORNER_TOL for distance in distances)
+                    for radius in (other.innerRadius, other.innerRadius + self.thk)):
+                return True
+        return False
+
     def _keepHoles(self, index, solid, overlap):
         """`solid` (leg `index` rebuilt, `_legSolid`) with the holes of the original leg:
         openings within the sheet, with material all around. Openings that reach an edge
-        of the leg, the flat face or (at gap 0) the miter are damage or an old relief."""
+        of the leg, the flat face or (at gap 0) the miter are damage or an old relief, and so
+        are the pockets old weld tabs left (`_tabPocket`)."""
         leg = self.legs[index]
         start = self.cornerPoint - leg.alongBend * leg.clean
         end = self._freeEnd(leg, leg.profile, leg.clean)
@@ -2366,7 +2395,8 @@ class SMCorner:
                            for border in borders)
                     or (leg.slope is not None and max(
                         (point - leg.slope["point"]).dot(leg.slope["normal"])
-                        for point in _outline(missing)) > -_CORNER_TOL * 10)):
+                        for point in _outline(missing)) > -_CORNER_TOL * 10)
+                    or self._tabPocket(index, missing)):
                 continue
             holes.append(missing)
         if holes:
@@ -2704,13 +2734,15 @@ class SMCorner:
             if radius is not None:
                 targets.append((upper, "upperBend", radius))
         for target, _, radius in targets:
+            target._findHoleOnly(radius)
             for index, leg in enumerate(self.legs):
                 # The clean sections lie behind the tab: behind the rim's end, the wall's end
                 # and the hole.
                 points = [] if target.rimStarts is None else [target.rimStarts[index]]
                 with target._inPlane(index):
                     points += target._weldPoints(index, kfactor)
-                    if radius > 0 and target.weldReach(index) > _CORNER_TOL:
+                    if radius > 0 and (target.holeOnly[index]
+                                       or target.weldReach(index) > _CORNER_TOL):
                         points += _outline(target.weldHole(index, radius, kfactor))
                 need = max((self.cornerPoint - point).dot(leg.alongBend)
                            for point in points) + self.thk * 0.1
@@ -2728,7 +2760,8 @@ class SMCorner:
                     _debugShow(bend, "Weld%d" % (index + 1))
                     bends[index][name] = bend.Solids
             if target is self and not any(bends):
-                raise _cornerError("At least 1 gap is needed")
+                raise _cornerError("Nothing to weld: the miter gap is so large that both walls "
+                                   "end before the corner")
             if radius > 0 and any(name in own for own in bends):
                 flats, flanges = target.reliefTools("Weld", radius * 2.0, 1.0, kfactor,
                                                     flatOnly=True)
@@ -3318,6 +3351,7 @@ class SMCorner:
         The gap between the flanges stays open."""
         sheet, others = self._splitSheet(shape)
         self._findWallEnds()
+        self._findHoleOnly(radius)
         bends, stubs = [], []
         for index in range(2):
             with self._inPlane(index):
@@ -3358,6 +3392,21 @@ class SMCorner:
                 else atPlane is not None and ends[index] < atPlane - _CORNER_TOL * 10):
             self.wallEnds, self.cover = ends, index
 
+    def _findHoleOnly(self, radius):
+        """`holeOnly`: outside corners where only one flange runs past the corner point. The
+        other leg gets no weld tab, but the weld hole is cut from its bend too, or a tooth is
+        left standing in the hole."""
+        self.holeOnly = [False, False]
+        if self.inside or radius <= 0:
+            return
+        reaches = []
+        for index in range(2):
+            with self._inPlane(index):
+                self._flange(self.legs[index])
+                reaches.append(self.weldReach(index) > _CORNER_TOL)
+        if any(reaches):
+            self.holeOnly = [not reach for reach in reaches]
+
     def _weldBend(self, index, kfactor, radius, clean=None):
         """(bend, stub) of leg `index` for `weld`: the bend at the corner with its weld tab
         and without its weld hole, drawn as one shape in the flat pattern and bent, and
@@ -3369,7 +3418,7 @@ class SMCorner:
         self._flange(leg)
         reach = self.weldReach(index)
         wallEnd = self.wallEnds[index]
-        if reach < _CORNER_TOL and wallEnd is None:
+        if reach < _CORNER_TOL and wallEnd is None and not self.holeOnly[index]:
             return None, None
         developed = self.developedLength(leg, kfactor)
         top, gapPoint = self._weldPoints(index, kfactor)
@@ -3379,7 +3428,7 @@ class SMCorner:
             # Two rims with a gap between them: from the rim's own corner.
             start = self.rimStarts[index]
         # From where on the bend is whole: past the damage and past the hole.
-        whole = reach if self.inside else self._outsideDamage(leg)
+        whole = reach if self.inside else self._outsideDamage(leg, developed, kfactor)
         if wallEnd is not None:
             rimEnd = (0.0 if self.rimStarts is None
                       else (corner - self.rimStarts[index]).dot(leg.alongBend))
@@ -3420,6 +3469,9 @@ class SMCorner:
             stub = self._bendTool(leg, self._legRect(leg, 0.0, whole, 0.0, developed), kfactor)
             if self.inside:
                 stub = stub.common(_halfSpace(*self.cutPlane(index, 0.0), self.size))
+        if clean is None and not self.inside and self.rimStarts is None:
+            oldTab = self._oldTab(leg, whole, developed, kfactor)
+            stub = stub if oldTab is None else oldTab
         leaning = (self.rimStarts is not None
                    and leg.flangeDir.dot(self.cutPlane(index, 0.0)[1]) < -1e-6)
         if self.inside and self.cover != index and (
@@ -3432,12 +3484,25 @@ class SMCorner:
             bend = bend.common(_halfSpace(*self.cutPlane(index, 0.0), self.size))
         return (bend if bend.Solids else None), stub
 
-    def _outsideDamage(self, leg):
+    def _outsideDamage(self, leg, developed, kfactor):
         """Outside corners: how far from the corner point the bend of `leg` is damaged (an old
-        relief) in the corner as it is; 0 if it is whole up to there or mitered."""
+        relief or weld hole, a perforation) in the corner as it is; 0 if it is whole up to
+        there or mitered. Openings that do not reach the corner's end of the bend do not
+        count."""
         if self.mitered or self.rimStarts is not None:
             return 0.0
-        return self._insideReach(leg)
+        # A little thinner than the sheet: no faces on each other.
+        bend = self._bendTool(leg, self._legRect(leg, 0.0, leg.far, 0.0, developed), kfactor,
+                              margin=-self.thk * 0.01)
+        damage = 0.0
+        for missing in bend.cut(self.shape).Solids:
+            if missing.Volume < (self.thk * 0.01) ** 3:
+                continue
+            dists = [(self.cornerPoint - point).dot(leg.alongBend)
+                     for face in missing.Faces for point in _outline(face)]
+            if min(dists) < _CORNER_TOL * 10:
+                damage = max(damage, max(dists))
+        return damage if damage > _CORNER_TOL * 10 else 0.0
 
     def _flatOpenings(self, sheet):
         """What is missing in the flat face at the corner point, as after an old relief: solids
@@ -3612,15 +3677,15 @@ class SMCorner:
         can lie before the corner point, on the bend: the bend is cut up to the tangent
         line there too, so the tab's edge runs on along the bend's cut."""
         corner = self.cornerPoint
-        top, gapPoint = self._weldPoints(index, kfactor)
+        _, gapPoint = self._weldPoints(index, kfactor)
         circle = Part.Face(Part.Wire(Part.makeCircle(radius, corner, self.faceNormal)))
         distance = (gapPoint - corner).Length
         if radius >= distance - _CORNER_TOL:
             raise _cornerError("Radius is too big use Circular type instead")
         along = _unit(gapPoint - corner)
         side = _unit(self.faceNormal.cross(along))
-        if side.dot(top - corner) < 0:
-            side = -side
+        if side.dot(self.legs[index].alongBend) > 0:
+            side = -side        # Into the leg, also where the flange ends at the corner point.
         angle = math.acos(radius / distance)
         tangent = corner + (along * math.cos(angle) + side * math.sin(angle)) * radius
         # Wound like the circle on both legs: faces with opposite normals are not merged, and
@@ -3645,7 +3710,7 @@ class SMCorner:
             end = self.cornerPoint if self.rimStarts is None else self.rimStarts[index]
             flangeEdge = closest_edge(self.shape, leg.edge, end)
             if flangeEdge is None:
-                return 0.0
+                return self._flangeReach(leg) if self.rimStarts is None else 0.0
             return max(flangeEdge.Length - (self.cornerPoint - end).Length, 0.0)
         planePoint, planeNormal = self.endPlane(index, self.gap, self.overlap)
         rate = leg.alongBend.dot(planeNormal)
@@ -3653,6 +3718,55 @@ class SMCorner:
             return 0.0
         start = self._flangeStart(leg)
         return max((planePoint - start).dot(planeNormal) / rate, 0.0)
+
+    def _flangeReach(self, leg):
+        """`weldReach` of a corner as it is whose bend does not end at the corner point (cut
+        by an old weld hole or relief, or by a perforation): how far the flange's own surface
+        on the selected face's side runs past the corner point, along the line where the
+        flange starts. 0 if it ends before it."""
+        self._flange(leg)
+        start = self._flangeStart(leg)
+        normal = leg.flangeNormal if leg.selectedOuter else -leg.flangeNormal
+        step = self.thk * 1e-3
+        line = Part.makeLine(start - leg.alongBend * leg.far, start + leg.alongBend * self.size)
+        line.translate(leg.flangeDir * step)
+        reach = 0.0
+        for face in self.shape.Faces:
+            if (not isinstance(face.Surface, Part.Plane)
+                    or face.normalAt(0, 0).dot(normal) < 1 - 1e-6
+                    or abs((face.Surface.Position - start).dot(normal)) > _CORNER_TOL * 10):
+                continue
+            for edge in face.common(line).Edges:
+                ends = [(vertex.Point - start).dot(leg.alongBend) for vertex in edge.Vertexes]
+                # Only what runs through the corner: past it on its own it is no part of this
+                # flange.
+                if min(ends) > _CORNER_TOL or max(ends) <= reach:
+                    continue
+                reach = max(ends)
+                # The end on the line itself, not a step above it.
+                for vertex in face.Vertexes:
+                    offset = vertex.Point - start
+                    along = offset.dot(leg.alongBend)
+                    if (abs(along - reach) < step * 10
+                            and (offset - leg.alongBend * along).Length < _CORNER_TOL * 10):
+                        reach = along
+                        break
+        return max(reach, 0.0)
+
+    def _oldTab(self, leg, whole, developed, kfactor):
+        """Outside corners as they are: if an earlier weld added a tab to the bend of `leg`
+        past the corner point, a tool that removes it and the bend up to `whole` from the
+        corner point; else None. It stays on this leg's side of the miter: past it is the
+        other leg."""
+        tool = self._bendTool(leg, self._legRect(leg, -self.size / 4.0, 0.0, 0.0, developed),
+                              kfactor)
+        half = _halfSpace(*self.cutPlane(self.legs.index(leg), 0.0), self.size)
+        if self.shape.common(tool.common(half)).Volume < (self.thk * 0.01) ** 3:
+            return None
+        if whole > 0:
+            tool = self._bendTool(leg, self._legRect(leg, -self.size / 4.0, whole, 0.0,
+                                                     developed), kfactor)
+        return tool.common(half)
 
     def _insideReach(self, leg, atFlange=False):
         """Inside corner: how far from the corner point (along its bend line, into the

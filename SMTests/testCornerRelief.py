@@ -1,19 +1,9 @@
 # #######################################################################
 #
 #  This program is free software; you can redistribute it and/or
-#  modify it under the terms of the GNU Lesser General Public
-#  License as published by the Free Software Foundation; either
-#  version 2 of the License, or (at your option) any later version.
-#
-#  This program is distributed in the hope that it will be useful,
-#  but WITHOUT ANY WARRANTY; without even the implied warranty of
-#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-#  GNU General Public License for more details.
-#
-#  You should have received a copy of the GNU Lesser General Public
-#  License along with this program; if not, write to the Free Software
-#  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,
-#  MA 02110-1301, USA.
+#  modify it under the terms of the GNU Lesser General Public License
+#  as published by the Free Software Foundation; either version 2.1 of
+#  the License, or (at your option) any later version.
 #
 # #######################################################################
 
@@ -27,6 +17,7 @@ import re
 import os
 import platform
 import tempfile
+import textwrap
 import time
 import traceback
 import unittest
@@ -142,7 +133,8 @@ def _justified(relief, error):
     """Relief errors that are right for the corner, not bugs."""
     reasons = []
     if "Weld" in relief:
-        reasons += ["At least 1 gap is needed"]  # No flange reaches past the corner.
+        # No flange reaches past the corner (with the miter: a large gap on sharp bends).
+        reasons += ["At least 1 gap is needed", "Nothing to weld: the miter gap"]
     if any(reason in str(error) for reason in reasons):
         log.info("  %s not possible here: %s", relief, error)
         return True
@@ -268,7 +260,8 @@ class _LoggedTestCase(unittest.TestCase):
 
         corners = []
         made = []       # (shape, settings) of every corner made, for the pictures.
-        init, build = SMCorner.__init__, SMCorner.build
+        init, build, relieved = SMCorner.__init__, SMCorner.build, SMCorner.buildRelieved
+        failure = None
         makeRelief = SheetMetalCornerReliefCmd.smCornerR
         if RENDER_RESULTS:
             def recorded(corner, *args, **kwargs):
@@ -281,6 +274,17 @@ class _LoggedTestCase(unittest.TestCase):
                                      "miterOverlap": overlap, "refine": corner.refine}))
                 return shape
 
+            def recordedRelieved(corner, gap, overlap, relief, size, ratio, kfactor, *args,
+                                 **kwargs):
+                shape = relieved(corner, gap, overlap, relief, size, ratio, kfactor, *args,
+                                 **kwargs)
+                # Called by a test itself, it takes sizes that `smCornerR` refuses.
+                made.append((shape, {"reliefsketch": relief, "size": size, "ratio": ratio,
+                                     "kfactor": kfactor, "miter": True, "miterGap": gap,
+                                     "miterOverlap": overlap, "refine": corner.refine,
+                                     "smallest": corner.smallestSize(relief, kfactor)}))
+                return shape
+
             def recordedRelief(*args, **kwargs):
                 shape = makeRelief(*args, **kwargs)
                 settings = inspect.signature(makeRelief).bind(*args, **kwargs)
@@ -289,6 +293,7 @@ class _LoggedTestCase(unittest.TestCase):
                 return shape
 
             SMCorner.__init__, SMCorner.build = recorded, recordedBuild
+            SMCorner.buildRelieved = recordedRelieved
             # Both the feature and the tests (imported by name) call it.
             SheetMetalCornerReliefCmd.smCornerR = globals()["smCornerR"] = recordedRelief
         previous = SheetMetalCornerReliefCmd._debugSink
@@ -298,62 +303,97 @@ class _LoggedTestCase(unittest.TestCase):
         except unittest.SkipTest:
             raise
         except BaseException as exc:
+            failure = exc
             self._saveShapes(label, keep, exc)
             raise
         finally:
             SheetMetalCornerReliefCmd._debugSink = previous
             SMCorner.__init__, SMCorner.build = init, build
+            SMCorner.buildRelieved = relieved
             SheetMetalCornerReliefCmd.smCornerR = globals()["smCornerR"] = makeRelief
             if RENDER_RESULTS:
-                self._saveImages(label, keep, corners, made)
+                self._saveImages(label, keep, corners, made, failure)
 
     def _fileName(self, label):
         return re.sub(r"[^A-Za-z0-9_.-]+", "_", "%s__%s" % (self._testMethodName, label))
 
     @staticmethod
     def _settingsText(shape, corner, made):
-        """Two lines for the picture of `shape`: the part and the settings it was made
-        with (`made`: the corners made in the test)."""
-        lines = []
+        """Short lines for the picture of `shape`: the part and the settings it was made
+        with (`made`: the corners made in the test), and whether its size is one that FreeCAD
+        refuses."""
+        parts = []
         if corner is not None:
             legs = [leg for leg in corner.legs if leg.cyl is not None]
             for leg in legs:
                 if leg.innerRadius is None:     # Not needed for the relief so far.
                     corner._flange(leg)
             base = math.degrees(corner.legs[0].alongBend.getAngle(corner.legs[1].alongBend))
-            lines.append("Part: thickness %g, base angle %g, bend radius %s, bend angle %s, "
-                         "%s corner" % (
-                round(corner.thk, 3), round(360.0 - base if corner.inside else base, 1),
-                " / ".join(sorted({"%g" % round(leg.innerRadius, 3) for leg in legs})),
-                " / ".join("%g" % round(math.degrees(leg.bendAngle), 1)
+            parts.append("%s corner %g°, bends %s, radius %s, thickness %g" % (
+                "Inside" if corner.inside else "Outside",
+                round(360.0 - base if corner.inside else base, 1),
+                " / ".join("%g°" % round(math.degrees(leg.bendAngle), 1)
                            for leg in legs if leg.bendAngle is not None),
-                "inside" if corner.inside else "outside"))
+                " / ".join(sorted({"%g" % round(leg.innerRadius, 3) for leg in legs})),
+                round(corner.thk, 3)))
         settings = next((settings for result, settings in reversed(made)
                          if result.isSame(shape) or result.isPartner(shape)),
                         made[-1][1] if made else None)
         if settings is None:
-            return lines
+            return ["   |   ".join(parts)] if parts else []
         relief = settings["reliefsketch"]
-        text = "Relief: " + relief
-        if relief in ("Circle", "Square", "Weld"):
-            text += ", size %g" % settings["size"]
+        if relief == "None":
+            text = "No relief"
+        elif relief in ("Circle", "Square", "Weld"):
+            text = "%s, size %g" % (relief, settings["size"])
         elif relief.endswith("-Scaled"):
-            text += ", ratio %g" % settings["ratio"]
-        if relief != "None":
-            text += ", k-factor %g" % settings["kfactor"]
-        text += "   |   Miter: "
-        if settings["miter"]:
-            text += "on, gap %g, overlap %s" % (settings["miterGap"], settings["miterOverlap"])
+            text = "%s, ratio %g" % (relief, settings["ratio"])
         else:
-            text += "off"
-        text += "   |   Refine: " + ("on" if settings["refine"] else "off")
-        return lines + [text]
+            text = relief
+        if relief != "None":
+            text += ", k %g" % settings["kfactor"]
+        parts.append(text)
+        if settings["miter"]:
+            text = "Miter, gap %g" % settings["miterGap"]
+            if settings["miterOverlap"] != "None":
+                text += ", overlap " + settings["miterOverlap"]
+            parts.append(text)
+        else:
+            parts.append("Miter off")
+        if not settings["refine"]:
+            parts.append("Refine off")
+        lines = ["   |   ".join(parts)]
+        if settings.get("size", 0.0) < settings.get("smallest", 0.0) - 1e-6:
+            lines.append(("Too small on purpose: an error in FreeCAD (smallest %.2f)"
+                          % (math.ceil(settings["smallest"] * 100.0 - 1e-6) / 100.0),
+                          (190, 100, 0)))
+        return lines
 
-    def _saveImages(self, label, shapes, corners, made):
-        """Pictures of the end results among the `_artifacts` shapes."""
+    def _verdictText(self, failure):
+        """Short lines for a picture: whether the checks of this (sub)test passed, with what
+        the test is for (the first sentence of its description, or the beginning of it)."""
+        purpose = re.sub(r"\s*\([^)]*\)", "", " ".join((self._testMethodDoc or "").split()))
+        purpose = re.split(r"\.(?:\s|$)", purpose)[0]
+        if len(purpose) > 110:
+            cut = max(purpose.rfind(mark, 30, 110) for mark in (", ", ": ", "; ", " ("))
+            purpose = purpose[:cut] if cut > 0 else textwrap.shorten(purpose, 110,
+                                                                     placeholder=" ...")
+        purpose = "   " + purpose if purpose else ""
+        if failure is None:
+            return [("PASSED" + purpose, (20, 130, 60))]
+        reason = " ".join(str(failure).split()) or type(failure).__name__
+        return [("FAILED" + purpose, (200, 30, 30)),
+                (textwrap.shorten(reason, 140, placeholder=" ..."), (200, 30, 30))]
+
+    def _saveImages(self, label, shapes, corners, made, failure=None):
+        """Pictures of the end results among the `_artifacts` shapes, with the verdict:
+        `failure` is the exception that ended the (sub)test, None if it passed. Failed before
+        there was a result: a picture of the part it started from."""
         names = [name for name in shapes
                  if name in ("result", "top", "bottom", "lower", "upper")
                  or re.fullmatch(r"result\d+|upper\d+", name)]
+        if failure is not None and not names and "input" in shapes:
+            names = ["input"]
         # The corner to look at: on hats and boxes the base corner, not the upper one.
         corner = max(corners, default=None, key=lambda corner: min(
             leg.flat.Area for leg in corner.legs))
@@ -368,9 +408,10 @@ class _LoggedTestCase(unittest.TestCase):
                 width = None
                 if corner is not None:
                     width = max(12.0, 5.0 * (corner.thk + corner.legs[0].cyl.Surface.Radius))
-                shapeImage.saveCorner(shapes[name], path, corner, width, before=before,
-                                      text=[shapeImage.titleOf(path)] + self._settingsText(
-                                          shapes[name], corner, made))
+                shapeImage.saveCorner(shapes[name], path, corner, width,
+                                      before=None if name == "input" else before,
+                                      text=([shapeImage.titleOf(path)] + self._verdictText(failure)
+                                            + self._settingsText(shapes[name], corner, made)))
             except Exception:
                 log.error("Could not save %s\n%s", path, traceback.format_exc())
 
@@ -973,9 +1014,13 @@ class TestCornerMiter(_LoggedTestCase):
                             self.assertLess(_shapeDifference(result, expected), 1e-3)
 
     def test_slope(self):
+        """A wall whose top edge slopes at the corner: the same as mitering the straight wall
+        and cutting the slope afterwards."""
         self._checkSlopes(("falling", "rising"))
 
     def test_chamfer(self):
+        """A wall with a chamfer at the corner: the same as mitering the straight wall and
+        cutting the chamfer afterwards."""
         self._checkSlopes(("chamfer",))
 
     def test_step(self):
@@ -1174,9 +1219,13 @@ class TestCornerMiter(_LoggedTestCase):
                                 1e-4, "the filled gaps change the mitered corner")
 
     def test_hat_weld(self):
+        """Weld on a hat with the miter: the base corner and the upper one are both welded, the
+        same as mitering first and welding each with Miter off."""
         self._checkUpperWeld("Hat")
 
     def test_box_weld(self):
+        """Weld on a box with the miter: the base corner and the upper one are both welded, the
+        same as mitering first and welding each with Miter off."""
         self._checkUpperWeld("Box")
 
     def _checkUpperWeld(self, kind):
@@ -1260,9 +1309,13 @@ class TestCornerMiter(_LoggedTestCase):
                                     "differs from welding the mitered corner")
 
     def test_hat_both_corners(self):
+        """Reliefs on a hat: with the miter both corners get the relief, whichever is selected;
+        with Miter off only the selected one."""
         self._checkBothCorners("Hat")
 
     def test_box_both_corners(self):
+        """Reliefs on a box: with the miter both corners get the relief, whichever is selected;
+        with Miter off only the selected one."""
         self._checkBothCorners("Box")
 
     def _checkBothCorners(self, kind):
@@ -1370,15 +1423,23 @@ class TestCornerMiter(_LoggedTestCase):
                                     "depends on the selected edges")
 
     def test_box_closed_around(self):
+        """The bends of a box meet all around a small relief, on the base corner and the upper
+        one; the gaps between the walls and between the rims stay open."""
         self._checkUpperClosed("Box", ((0.4, "None"), (0.0, "None")))
 
     def test_box_closed_around_overlap(self):
+        """The bends of a box meet all around a small relief, with an overlap; the gaps between
+        the walls and between the rims stay open."""
         self._checkUpperClosed("Box", ((0.4, "Left"), (0.4, "Right")))
 
     def test_hat_closed_around(self):
+        """The bends of a hat's base corner meet all around a small relief; on its upper corner
+        the gaps run on into the relief."""
         self._checkUpperClosed("Hat", ((0.4, "None"), (0.0, "None")))
 
     def test_hat_closed_around_overlap(self):
+        """The bends of a hat's base corner meet all around a small relief, with an overlap; on
+        its upper corner the gaps run on into the relief."""
         self._checkUpperClosed("Hat", ((0.4, "Left"), (0.4, "Right")))
 
     def _checkOpened(self, corner, upper, result, relief, size, keep):
@@ -1492,12 +1553,14 @@ class TestCornerMiter(_LoggedTestCase):
                 self.assertEqual(len(result.Solids), 1)
 
     def test_both_faces_give_same_result(self):
+        """The same miter whichever face of the sheet the bend edges are selected on."""
         base, _ = self.cases["right"]
         top = self._build(self._corner(base, top=True), 0.0)
         bottom = self._build(self._corner(base, top=False), 0.0)
         self.assertAlmostEqual(top.Volume, bottom.Volume, places=3)
 
     def test_other_bodies_untouched(self):
+        """Other solids in the shape are passed through unchanged."""
         base, outer = self.cases["right"]
         other = Part.makeBox(5, 5, 5, Vector(-30, -30, 0))
         shape = _stepRoundtrip(Part.makeCompound([
@@ -1507,6 +1570,7 @@ class TestCornerMiter(_LoggedTestCase):
         self.assertTrue(any(abs(solid.Volume - other.Volume) < 1e-6 for solid in result.Solids))
 
     def test_rejects_bad_selection(self):
+        """Edges on different faces of the sheet raise an error."""
         base, _ = self.cases["right"]
         top = base.getElement(_bendEdgeNames(base, top=True)[0])
         bottom = base.getElement(_bendEdgeNames(base, top=False)[1])
@@ -1514,6 +1578,7 @@ class TestCornerMiter(_LoggedTestCase):
             SMCorner(base, top, bottom)
 
     def test_unfold(self):
+        """A mitered part can be unfolded, and keeps its volume."""
         import SheetMetalUnfoldCmd
         from SheetMetalUnfoldCmd import SMUnfold
         if not SheetMetalUnfoldCmd.NewUnfolderAvailable:
@@ -1831,33 +1896,53 @@ class TestCornerProfiles(_LoggedTestCase):
                                         "changes the corner not selected")
 
     def test_box_walls_out_rims_70(self):
+        """A box whose walls lean out, with rims bent 70 degrees: overlaps, gaps and every
+        relief type with the miter, and Miter off on each corner."""
         self._checkProfile(70.0, 70.0, True)
 
     def test_box_walls_out_rims_110(self):
+        """A box whose walls lean out, with rims bent 110 degrees: overlaps, gaps and every
+        relief type with the miter, and Miter off on each corner."""
         self._checkProfile(70.0, 110.0, True)
 
     def test_box_walls_in_rims_70(self):
+        """A box whose walls lean in, with rims bent 70 degrees: overlaps, gaps and every relief
+        type with the miter, and Miter off on each corner."""
         self._checkProfile(110.0, 70.0, True)
 
     def test_box_walls_in_rims_110(self):
+        """A box whose walls lean in, with rims bent 110 degrees: overlaps, gaps and every
+        relief type with the miter, and Miter off on each corner."""
         self._checkProfile(110.0, 110.0, True)
 
     def test_hat_walls_out_rims_70(self):
+        """A hat whose walls lean out, with rims bent 70 degrees: overlaps, gaps and every
+        relief type with the miter, and Miter off on each corner."""
         self._checkProfile(70.0, 70.0, False)
 
     def test_hat_walls_out_rims_110(self):
+        """A hat whose walls lean out, with rims bent 110 degrees: overlaps, gaps and every
+        relief type with the miter, and Miter off on each corner."""
         self._checkProfile(70.0, 110.0, False)
 
     def test_hat_walls_in_rims_70(self):
+        """A hat whose walls lean in, with rims bent 70 degrees: overlaps, gaps and every relief
+        type with the miter, and Miter off on each corner."""
         self._checkProfile(110.0, 70.0, False)
 
     def test_hat_walls_in_rims_110(self):
+        """A hat whose walls lean in, with rims bent 110 degrees: overlaps, gaps and every
+        relief type with the miter, and Miter off on each corner."""
         self._checkProfile(110.0, 110.0, False)
 
     def test_hat_small_relief_walls_out(self):
+        """A small relief on a hat whose walls lean out: the gaps run on into it on the upper
+        corner, without notches or slivers."""
         self._checkSmallRelief(70)
 
     def test_hat_small_relief_walls_in(self):
+        """A small relief on a hat whose walls lean in: the gaps run on into it on the upper
+        corner, without notches or slivers."""
         self._checkSmallRelief(110)
 
     def _checkThirdBend(self, wall, rim, inward, lip, back=False):
@@ -1956,27 +2041,43 @@ class TestCornerProfiles(_LoggedTestCase):
                 self.assertLess(_shapeDifference(both, other), 2e-2, "depends on the order")
 
     def test_third_bend_hat(self):
+        """Third bend, a hat with its rims bent up once more: that corner is one of its own;
+        miter and relief on one leave the other alone, in either order."""
         self._checkThirdBend(90, 90, False, 90)
 
     def test_third_bend_hat_down(self):
+        """Third bend, a hat with its rims bent down once more: that corner is one of its own;
+        miter and relief on one leave the other alone, in either order."""
         self._checkThirdBend(90, 90, False, 90, back=True)
 
     def test_third_bend_hat_leaning(self):
+        """Third bend, a hat with leaning walls and its rims bent once more: that corner is one
+        of its own; miter and relief on one leave the other alone, in either order."""
         self._checkThirdBend(70, 70, False, 60)
 
     def test_third_bend_hat_sloping(self):
+        """Third bend, a hat with sloping rims bent once more: that corner is one of its own;
+        miter and relief on one leave the other alone, in either order."""
         self._checkThirdBend(110, 90, False, 90)
 
     def test_third_bend_hat_sloping_out(self):
+        """Third bend, a hat with walls leaning out and sloping rims bent once more: that corner
+        is one of its own; miter and relief on one leave the other alone, in either order."""
         self._checkThirdBend(70, 90, False, 90)
 
     def test_third_bend_box_sloping(self):
+        """Third bend, a box with sloping rims bent once more: that corner is one of its own;
+        miter and relief on one leave the other alone, in either order."""
         self._checkThirdBend(110, 90, True, 90)
 
     def test_third_bend_box(self):
+        """Third bend, a box with its rims bent once more: that corner is one of its own; miter
+        and relief on one leave the other alone, in either order."""
         self._checkThirdBend(90, 90, True, 90)
 
     def test_third_bend_box_lip(self):
+        """Third bend, a box with a lip on its rims: that corner is one of its own; miter and
+        relief on one leave the other alone, in either order."""
         self._checkThirdBend(90, 90, True, 90, back=True)
 
     def _checkSmallRelief(self, wall):
@@ -2262,6 +2363,144 @@ class TestCornerReliefFeature(_LoggedTestCase):
                         self.assertRaisesRegex(SheetMetalTools.SMException, "two bends"):
                     smCornerR(relief, 1.0, 1.0, kfactor=0.4, selEdgeNames=[bend, side],
                               MainObject=wall, miter=miter)
+
+    def _weldBothSides(self, shape, size, reference=None, **options):
+        """Weld `shape` with the edges on the outside and on the inside of the part selected:
+        the same sound solid, and that of `reference`."""
+        results = []
+        for top in (False, True):
+            part = self.doc.addObject("Part::Feature", "WeldPart")
+            part.Shape = shape
+            result = smCornerR(reliefsketch="Weld", size=size, kfactor=0.4,
+                               selEdgeNames=_bendEdgeNames(shape, top=top)[:2],
+                               MainObject=part, **options)
+            result.check(True)
+            self.assertTrue(result.isValid())
+            self.assertEqual(len(result.Solids), 1)
+            results.append(result)
+        self.assertAlmostEqual(results[0].Volume, results[1].Volume, places=3)
+        if reference is not None:
+            self.assertAlmostEqual(results[0].Volume, reference.Volume, places=3)
+            self.assertLess(_shapeDifference(results[0], reference), 1e-2)
+        return results[0]
+
+    def test_weld_again(self):
+        """Weld again, 90 degree bends, Miter off: the same as on a clean corner. Also where the
+        bends stop short of the corner."""
+        self._checkWeldAgain(90, 90)
+
+    def test_weld_again_sharp(self):
+        """Weld again, 160 degree bends, Miter off: the same as on a clean corner. Also where the
+        bends stop short of the corner."""
+        self._checkWeldAgain(130, 160)
+
+    def _checkWeldAgain(self, base, bend):
+        """Miter off: Weld on a corner whose bends do not end at the corner point, as an older
+        weld hole was cut from them (its tabs are replaced), or they stop a little short of it
+        (perforated bends): the same as the weld on the whole corner."""
+        clean = TestCornerMiter._walls.__func__(self, base, bend, 1.0, 1.0)
+        corner = SMCorner(clean, *[clean.getElement(name)
+                                   for name in _bendEdgeNames(clean, top=False)[:2]])
+        short = clean
+        for leg in corner.legs:
+            corner._flange(leg)
+            developed = corner.developedLength(leg, 0.4)
+            short = short.cut(corner._bendTool(
+                leg, corner._legRect(leg, 0.0, 0.1, 0.0, developed), 0.4))
+        old = self._weldBothSides(clean, 0.2)
+        for size in (0.0, 1.0, 2.0):
+            reference = self._weldBothSides(clean, size)
+            for name, shape in (("welded", old), ("short", short)):
+                with self.subTest(base=base, bend=bend, size=size, part=name), \
+                        self._artifacts("weld_again_%s_%d_%g" % (name, base, size)) as keep:
+                    keep["input"] = shape
+                    keep["result"] = self._weldBothSides(shape, size, reference)
+
+    def test_miter_crossing_tabs(self):
+        """The miter cleans up old weld tabs that run through the other bend: the same as on
+        a clean corner."""
+        clean = TestCornerMiter._walls.__func__(self, 130, 160, 1.0, 1.0)
+        names = _bendEdgeNames(clean, top=False)[:2]
+        corner = SMCorner(clean, *[clean.getElement(name) for name in names])
+        # Each bend with a tab through the other bend, and a pocket where they cross: what a
+        # weld of an older version left.
+        tabs = []
+        for leg in corner.legs:
+            corner._flange(leg)
+            width = corner.developedLength(leg, 0.4)
+            tabs.append(corner._bendTool(leg, corner._legRect(
+                leg, -2.5, 0.0, width * 0.45, width * 0.6), 0.4, margin=0.0))
+        pockets = [clean.common(tab) for tab in tabs]
+        self.assertGreater(min(pocket.Volume for pocket in pockets), 0.01)
+        crossing = clean.fuse(tabs).cut(pockets)
+        self.assertEqual(len(crossing.Solids), 1)
+        for relief, size, gap, overlap in (("None", 0.0, 0.0, "None"), ("Weld", 1.0, 0.0, "None"),
+                                           ("Weld", 1.0, 0.2, "None"), ("Weld", 0.2, 0.0, "Left"),
+                                           ("Square-Scaled", 0.0, 0.2, "Right")):
+            with self.subTest(relief=relief, size=size, gap=gap, overlap=overlap), \
+                    self._artifacts("crossing_tabs_%s_%g_gap%g_%s" % (
+                        relief, size, gap, overlap)) as keep:
+                keep["input"] = crossing
+                results = []
+                for shape in (clean, crossing):
+                    part = self.doc.addObject("Part::Feature", "TabPart")
+                    part.Shape = shape
+                    results.append(smCornerR(
+                        reliefsketch=relief, size=size, ratio=1.0, kfactor=0.4,
+                        selEdgeNames=_bendEdgeNames(shape, top=False)[:2], MainObject=part,
+                        miter=True, miterGap=gap, miterOverlap=overlap))
+                keep["expected"], keep["result"] = results
+                results[1].check(True)
+                self.assertEqual(len(results[1].Solids), 1)
+                self.assertAlmostEqual(results[0].Volume, results[1].Volume, places=3)
+                self.assertLess(_shapeDifference(*results), 1e-2)
+
+    def test_weld_one_wall(self):
+        """Only one wall runs past the corner: that one gets a tab, the hole is cut from both
+        bends (the other one kept a tooth standing in it)."""
+        clean = TestCornerMiter._walls.__func__(self, 90, 90, 1.0, 1.0)
+        corner = SMCorner(clean, *[clean.getElement(name)
+                                   for name in _bendEdgeNames(clean, top=False)[:2]])
+        corner._flange(corner.legs[0])
+        leg = corner.legs[0]
+        # The first wall ends with its bend.
+        developed = corner.developedLength(leg, 0.4)
+        shape = clean.cut(corner._flangeTool(
+            leg, corner._legRect(leg, -5.0, 0.0, developed, developed + 100.0), developed))
+        self.assertLess(shape.Volume, clean.Volume - 0.1)
+        for size in (1.0, 2.0):
+            with self.subTest(size=size), \
+                    self._artifacts("weld_one_wall_%g" % size) as keep:
+                keep["input"] = shape
+                result = self._weldBothSides(shape, size)
+                keep["result"] = result
+                welded = SMCorner(shape, *[shape.getElement(name) for name
+                                           in _bendEdgeNames(shape, top=False)[:2]])
+                welded._findHoleOnly(size / 2.0)
+                self.assertEqual(sorted(welded.holeOnly), [False, True])
+                for index, own in enumerate(welded.legs):
+                    hole = welded.weldHole(index, size / 2.0, 0.4)
+                    onBend = hole.common(welded._legRect(
+                        own, 0.0, 5.0, 0.0, welded.developedLength(own, 0.4)))
+                    tool = welded._bendTool(own, onBend.Faces[0], 0.4)
+                    self.assertGreater(tool.common(shape).Volume, 0.05)
+                    self.assertLess(tool.common(result).Volume, 1e-3, "tooth in the hole")
+
+    def test_overlap_touching(self):
+        """Overlap without a gap on nearly closed walls (160 degrees), which touch along a line
+        only: merging the faces must not make the shape intersect itself."""
+        clean = TestCornerMiter._walls.__func__(self, 129.2, 160, 1.0, 1.0)
+        names = _bendEdgeNames(clean, top=False)[:2]
+        for overlap in ("Left", "Right"):
+            for relief, size in (("None", 0.0), ("Circle", 4.0), ("Weld", 1.0)):
+                with self.subTest(overlap=overlap, relief=relief):
+                    part = self.doc.addObject("Part::Feature", "Touching")
+                    part.Shape = clean
+                    result = smCornerR(reliefsketch=relief, size=size, kfactor=0.4,
+                                       selEdgeNames=names, MainObject=part, miter=True,
+                                       miterGap=0.0, miterOverlap=overlap)
+                    result.check(True)
+                    self.assertEqual(len(result.Solids), 1)
 
     def test_tub_weld(self):
         """Weld on the corners of the Tub base shape: the hole is one outline on each leg and
@@ -2676,6 +2915,8 @@ class TestCornerBendAngles(_LoggedTestCase):
         return angles[0] == angles[1]
 
     def test_miter(self):
+        """Every bend angle, with gap 0 and 1: valid, closed on the miter plane, only the corner
+        replaced."""
         for name, variant, shape, names in self._cases():
             for overlap in self.OVERLAPS:
                 with self.subTest(case=name, variant=variant, overlap=overlap), \
@@ -3067,18 +3308,28 @@ class TestReliefNoMiter(_ReliefTests):
     GAPS = (None,)
 
     def test_circle(self):
+        """Circle relief, Miter off: the cut is clean, reaches into the bends, removes nothing
+        far from the corner and is the same on both sides."""
         self._runType("Circle", 3.0)
 
     def test_square(self):
+        """Square relief, Miter off: the cut is clean, reaches into the bends, removes nothing
+        far from the corner and is the same on both sides."""
         self._runType("Square", 3.0)
 
     def test_circle_scaled(self):
+        """Circle-Scaled relief, Miter off: the cut is clean, reaches into the bends, removes
+        nothing far from the corner and is the same on both sides."""
         self._runType("Circle-Scaled", 0.0, 1.2)
 
     def test_square_scaled(self):
+        """Square-Scaled relief, Miter off: the cut is clean, reaches into the bends, removes
+        nothing far from the corner and is the same on both sides."""
         self._runType("Square-Scaled", 0.0, 1.2)
 
     def test_weld(self):
+        """Weld, Miter off: the tabs only add material, the weld hole only removes some, and the
+        gap between the walls stays open."""
         self._runType("Weld", 1.0)
 
 
@@ -3172,18 +3423,28 @@ class TestReliefMiter(_ReliefTests):
     GAPS = (0.0, 1.0)
 
     def test_circle(self):
+        """Circle relief, Miter on: the cut is clean, reaches into the bends, removes nothing
+        far from the corner and is the same on both sides."""
         self._runType("Circle", 3.0)
 
     def test_square(self):
+        """Square relief, Miter on: the cut is clean, reaches into the bends, removes nothing
+        far from the corner and is the same on both sides."""
         self._runType("Square", 3.0)
 
     def test_circle_scaled(self):
+        """Circle-Scaled relief, Miter on: the cut is clean, reaches into the bends, removes
+        nothing far from the corner and is the same on both sides."""
         self._runType("Circle-Scaled", 0.0, 1.2)
 
     def test_square_scaled(self):
+        """Square-Scaled relief, Miter on: the cut is clean, reaches into the bends, removes
+        nothing far from the corner and is the same on both sides."""
         self._runType("Square-Scaled", 0.0, 1.2)
 
     def test_weld(self):
+        """Weld, Miter on: the tabs only add material, the weld hole only removes some, and the
+        gap between the walls stays open."""
         self._runType("Weld", 1.0)
 
     def test_weld_closed(self):
@@ -3344,7 +3605,7 @@ class TestReliefMiter(_ReliefTests):
                         self.assertLess(difference, 1e-4, "result depends on the edge order")
 
     def test_both_faces_same(self):
-        """The relief is drawn in the flat pattern: the same part whichever face of the
+        """The relief is drawn in the flat pattern, the result is the same part whichever face of the
         sheet the bend edges are selected on (both legs' bends cut, not one wrapped the
         wrong way)."""
         for corner_angle, angles in ((90, (90, 90)), (70, (135, 70))):
@@ -3408,7 +3669,7 @@ class TestReliefMiter(_ReliefTests):
                                         % (index + 1))
 
     def test_closed_around(self):
-        """The bends meet all around the relief, also with a gap between the walls: points on
+        """The bends meet all around a small relief, also with a gap between the walls. Points on
         the seam, at every depth of the sheet, are in the material unless the relief is
         there. And the relief's two halves meet on the seam without thin faces."""
         cases = [("70 / 135-70", _makeWalls(self.doc, 70, (135, 70), 2.0, 1.0),
@@ -3509,6 +3770,7 @@ class TestCornerQuick(_ReliefTests):
     ]
 
     def test_miter(self):
+        """One corner, mitered: valid and closed on the miter plane."""
         for name, variant, shape, names in self._cases():
             with self.subTest(case=name, variant=variant), \
                     self._artifacts("%s_%s_miter" % (name, variant)) as keep:
@@ -3519,5 +3781,6 @@ class TestCornerQuick(_ReliefTests):
                 self._checkMiter(shape, corner, result, keep)
 
     def test_reliefs(self):
+        """One corner with every relief type, in every mode."""
         for relief, size, ratio in self.RELIEFS:
             self._runType(relief, size, ratio)

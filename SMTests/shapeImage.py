@@ -180,7 +180,7 @@ def saveCorner(shape, path, corner=None, width=None, pixels=380, before=None, te
     """Save a picture of `shape` seen from outside the corner, from inside, from outside
     below, and straight from the top and the bottom. `before` (the part without the relief)
     adds the same views of it in a row above, in the same scale. `text`: lines written on
-    top (the first one larger). `corner` (SMCorner): show only the part around its corner
+    top (the first one larger), each a string or (string, colour). `corner` (SMCorner): show only the part around its corner
     point, up to `width` away along the flat face, with the walls up."""
     up, outward = Vector(0, 0, 1), Vector(-1, -1, 0)
     shapes = [shape] if before is None else [shape, before]
@@ -225,7 +225,8 @@ def saveCorner(shape, path, corner=None, width=None, pixels=380, before=None, te
     if text:
         _writeTitle(head, text[0])
     for number, line in enumerate(text[1:], 1):
-        _written(head, line, margin, 6 + 26 * number, 17)
+        line, color = (line, (60, 60, 60)) if isinstance(line, str) else line
+        _written(head, line, margin, 6 + 26 * number, 17, color)
     picture = [head]
     for part in parts:
         edge = np.full((part.shape[0], margin, 3), 255, np.uint8)
