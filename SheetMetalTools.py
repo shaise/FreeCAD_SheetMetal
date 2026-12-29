@@ -1216,6 +1216,12 @@ def smAddEnumProperty(obj, name, proptip, enumlist, defval=None, paramgroup="Par
         if defval is not None:
             setattr(obj, name, defval)
 
+def smFindEdgeContainingPoint(edges, point):
+    for edge in edges:
+        if point.isEqual(edge.Vertexes[0].Point, smEpsilon) or point.isEqual(edge.Vertexes[1].Point, smEpsilon):
+            return edge
+    return None
+
 def smGetThickness(obj, foldface):
     normal = foldface.normalAt(0, 0)
     theVol = obj.Volume
@@ -1234,6 +1240,8 @@ def smGetThickness(obj, foldface):
     p2 = p1 + estimated_thk * -1.5 * normal
     e1 = Part.makeLine(p1, p2)
     thkedge = obj.common(e1)
+    if len(thkedge.Edges) > 1:
+        thkedge = smFindEdgeContainingPoint(thkedge.Edges, p1)
     thk = thkedge.Length
     return thk
 
