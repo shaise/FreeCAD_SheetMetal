@@ -9,6 +9,26 @@ from SheetMetalBendCuts import BareEdgeBendInfo, build_relief_cuts, build_wave_c
 
 
 class TestBendCuts(unittest.TestCase):
+    def test_end_marks(self):
+        from SheetMetalBendCuts import build_end_marks
+
+        v = FreeCAD.Vector
+        outline = Part.makePolygon([v(0, 0), v(60, 0), v(60, 45), v(0, 45), v(0, 0)])
+        # Second bend is split by a hole. Its two inner ends must be ignored.
+        edges = [Part.makeLine(v(10, 45), v(10, 0)),
+                 Part.makeLine(v(35, 0), v(35, 15)),
+                 Part.makeLine(v(35, 20), v(35, 45))]
+        marks = build_end_marks(edges, outline, 1.5)
+        self.assertEqual(len(marks.Edges), 4)
+        self.assertAlmostEqual(marks.Length, 6)
+        self.assertEqual(sorted(round(e.CenterOfMass.y, 3) for e in marks.Edges),
+                         [0.75, 0.75, 44.25, 44.25])
+        for size in (0, -1, 22.5, 23):
+            with self.assertRaises(ValueError):
+                build_end_marks(edges[:1], outline, size)
+        with self.assertRaises(ValueError):
+            build_end_marks(edges[1:], outline, 15)
+
     def test_wave_contours(self):
         edge = Part.makeLine(FreeCAD.Vector(0, 0, 0), FreeCAD.Vector(100, 0, 0))
         cuts = build_wave_cuts(edge, 10, 1, 5, 0.6, 1)
