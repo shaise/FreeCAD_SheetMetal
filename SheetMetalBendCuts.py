@@ -212,6 +212,35 @@ def build_wave_cuts(edge, max_cut, bridge, edge_offset, gap, depth):
     return Part.makeCompound(slots)
 
 
+def build_end_marks(edges, outline, depth):
+    """Mark exterior endpoints of the trimmed V2 bends in their in-place frame.
+
+    Ignore ends created by holes. Reject a short segment rather than
+    replacing it with a full-length cut or joining the opposing marks.
+    """
+    if not math.isfinite(depth) or depth <= eps:
+        raise ValueError("Bend mark length must be positive.")
+
+    marks = []
+    for edge in edges:
+        if edge.Curve.TypeId != "Part::GeomLine":
+            raise ValueError("Bend marks require straight edges.")
+        a = edge.valueAt(edge.FirstParameter)
+        b = edge.valueAt(edge.LastParameter)
+        ends = [pt for pt in (a, b) if outline.distToShape(Part.Vertex(pt))[0] <= eps]
+        if not ends:
+            continue
+        if edge.Length - depth * len(ends) <= eps:
+            raise ValueError("Bend too short for end marks. Reduce the cut length.")
+        for pt in ends:
+            other = b if pt is a else a
+            tip = pt + (other - pt) * (depth / edge.Length)
+            marks.append(Part.makeLine(pt, tip))
+    if not marks:
+        raise ValueError("No bend ends touch the outside contour.")
+    return Part.makeCompound(marks)
+
+
 def build_relief_cuts(bend_infodata, max_cut, max_material, edge_offset,
                        profile_points=None, wave_gap=None, wave_depth=1.0):
     """Build relief-cut geometry for a whole list of bends at once.
