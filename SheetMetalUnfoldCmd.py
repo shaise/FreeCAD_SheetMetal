@@ -130,12 +130,15 @@ def smSaveKFactor(obj):
 
 
 def smUnfoldExportSketches(obj, useDialog=True):
-    if getattr(obj, "GenerateBendCuts", False) and obj.BendCutShapeMode == "wave":
+    if getattr(obj, "GenerateBendCuts", False) and (
+        obj.BendCutShapeMode == "wave" or
+        (obj.BendCutShapeMode == "straight" and getattr(obj, "BendEndsOnly", False))
+    ):
         # Updating child sketches can leave a Body's Unfold touched after
         # obj.recompute(); finish the document recompute before checking it.
         obj.Document.recompute()
         if any(state in obj.State for state in ("Touched", "Invalid")):
-            SMLogger.error("Recompute the Wave unfold successfully before exporting.\n")
+            SMLogger.error("Recompute the bend cuts successfully before exporting.\n")
             return
     if len(obj.UnfoldSketches) == 0:
         return
@@ -299,6 +302,11 @@ class SMUnfold:
                 "Generate laser bend-relief (hinge) cuts along the bend lines"),
             False,
         )
+        SheetMetalTools.smAddBoolProperty(obj,
+            "BendEndsOnly",
+            translate("SheetMetal", "Limit straight cuts to the outside ends of each bend"),
+            False,
+        )
         SheetMetalTools.smAddLengthProperty(obj,
                 "BendCutMaxMaterial",
                 translate("SheetMetal",
@@ -420,7 +428,10 @@ class SMUnfold:
         sketches = []
         if obj.GenerateSketch and unfolded_shape is not None:
             wave = obj.GenerateBendCuts and obj.BendCutShapeMode == "wave"
-            label_infodata = bend_infodata if obj.ShowBendAngles and not wave else []
+            ends_only = (obj.GenerateBendCuts and obj.BendCutShapeMode == "straight"
+                         and obj.BendEndsOnly)
+            show_labels = obj.ShowBendAngles and not (wave or ends_only)
+            label_infodata = bend_infodata if show_labels else []
 
             # Bend-relief cuts are a pure post-process of `bend_infodata`,
             # computed *before* it gets filtered above for label display
@@ -454,7 +465,21 @@ class SMUnfold:
             # substitution below.
             bend_lines_for_sketch = bend_lines
             extra_cut_layer_edges = None
-            if obj.GenerateBendCuts and bend_infodata:
+            if ends_only:
+                # V2 already clipped these edges to the material. Work in
+                # the in-place frame so holes do not create extra marks.
+                outline, _, _ = SheetMetalNewUnfolder.SketchExtraction.extract_manually(
+                    unfolded_shape, root_normal)
+                marks = SheetMetalBendCuts.build_end_marks(
+                    bend_lines.Edges, outline, obj.BendCutMaxCut.Value)
+                if obj.SeparateSketchLayers:
+                    transform = SheetMetalNewUnfolder.SketchExtraction.move_to_origin(
+                        outline, sel_face)
+                    extra_cut_layer_edges = marks.transformed(transform)
+                    bend_lines_for_sketch = Part.makeCompound([])
+                else:
+                    bend_lines_for_sketch = marks
+            elif obj.GenerateBendCuts and bend_infodata:
                 profile = self.getBendCutProfile(obj)
                 cut_compound, fallback_edges = SheetMetalBendCuts.build_relief_cuts(
                     bend_infodata,
@@ -734,6 +759,14 @@ if SheetMetalTools.isGuiLoaded():
             # (invoked below as a side effect of `taskConnectCheck`)
             # depends on it.
             self.bendCutsAvailable = NewUnfolderAvailable and not SheetMetalTools.use_old_unfolder()
+            from PySide.QtWidgets import QCheckBox
+            self.endsOnly = QCheckBox(translate("SheetMetal", "Bend ends only"))
+            self.endsOnly.setToolTip(translate("SheetMetal",
+                "Draw a straight positioning mark at each outside edge. "
+                "Max cut length sets the length of each mark."))
+            self.form.groupBendCutsBody.layout().addWidget(self.endsOnly)
+            SheetMetalTools.taskConnectCheck(obj, self.endsOnly, "BendEndsOnly",
+                                             self.chkBendCutsChange)
             self.populateMdsList()
             SheetMetalTools.taskConnectSelectionSingle(self.form.pushFace, self.form.txtFace, obj,
                                                        "baseObject", ["Face"])
@@ -933,6 +966,11 @@ if SheetMetalTools.isGuiLoaded():
         def chkBendCutsChange(self, _value=None):
             genCuts = self.form.chkBendCuts.isChecked() and self.form.chkBendCuts.isEnabled()
             self.form.groupBendCutsBody.setVisible(genCuts)
+            straight = self.form.radioStraightCut.isChecked()
+            self.endsOnly.setVisible(genCuts and straight)
+            pattern = not (straight and self.endsOnly.isChecked())
+            self.form.maxMaterialDist.setEnabled(pattern)
+            self.form.cutEdgeOffset.setEnabled(pattern)
             useSketch = genCuts and self.form.radioSketchCut.isChecked()
             self.form.groupCutShape.setVisible(useSketch)
             self.form.groupWaveCut.setVisible(genCuts and self.form.radioWaveCut.isChecked())
